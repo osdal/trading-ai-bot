@@ -69,11 +69,6 @@ class DbReporter:
         """
         await self._patch({"is_running": True})
 
-    async def report_llm_status(self, llm_status_dict: Optional[dict]) -> None:
-        """Передаёт состояние LLM-фильтра (провайдеры, ошибки, лимиты) в БД/дашборд."""
-        if llm_status_dict is None:
-            return
-        await self._patch({"llm_status": llm_status_dict})
 
     async def report_position(self, position_dict: Optional[dict]) -> None:
         await self._patch({"position": position_dict})
@@ -108,23 +103,6 @@ class DbReporter:
         except Exception:
             return None
 
-    async def get_global_mode(self) -> Optional[str]:
-        """Глобальный режим флота (semi_auto | manual | auto). None при сбое."""
-        session = await self._get_session()
-        if session is None:
-            return None
-        try:
-            async with session.get(
-                f"{API_URL}/mode",
-                timeout=aiohttp.ClientTimeout(total=3),
-            ) as resp:
-                if resp.status >= 400:
-                    return None
-                data = await resp.json()
-                mode = str(data.get("mode") or "").strip().lower()
-                return mode or None
-        except Exception:
-            return None
 
     async def claim_manual_order(self) -> Optional[dict]:
         """Атомарно забирает одну pending-заявку ручного входа для символа."""
@@ -227,99 +205,6 @@ class DbReporter:
             self.log.debug(f"[MANUAL] ack error: {e}")
             return False
 
-    # ---------------- relay signals (testnet -> live) ----------------
-    async def publish_relay_signal(self, payload: dict) -> bool:
-        """Публикует сигнал в live-API (env SIGNAL_RELAY_URL). Best-effort."""
-        base = os.getenv("SIGNAL_RELAY_URL")
-        if not base:
-            return False
-        session = await self._get_session()
-        if session is None:
-            return False
-        try:
-            async with session.post(
-                f"{base.rstrip('/')}/signals",
-                json=_clean_nums(dict(payload)),
-                timeout=aiohttp.ClientTimeout(total=5),
-            ) as resp:
-                if resp.status >= 400:
-                    self.log.warning(f"[RELAY] publish failed: {resp.status}")
-                    return False
-                return True
-        except Exception as e:
-            self.log.debug(f"[RELAY] publish error: {e}")
-            return False
-
-    async def get_relay_signals(self) -> list:
-        session = await self._get_session()
-        if session is None:
-            return []
-        try:
-            async with session.get(
-                f"{API_URL}/signals?symbol={self.symbol}&limit=20",
-                timeout=aiohttp.ClientTimeout(total=5),
-            ) as resp:
-                if resp.status >= 400:
-                    return []
-                data = await resp.json()
-                return data.get("signals") or []
-        except Exception as e:
-            self.log.debug(f"[RELAY] fetch error: {e}")
-            return []
-
-    async def ack_relay_signal(self, signal_id: int, status: str = "consumed", note: Optional[str] = None) -> None:
-        session = await self._get_session()
-        if session is None:
-            return
-        try:
-            async with session.post(
-                f"{API_URL}/signals/{signal_id}/ack",
-                json={"status": status, "note": note},
-                timeout=aiohttp.ClientTimeout(total=5),
-            ) as resp:
-                return
-        except Exception:
-            return
-
-    async def report_rejected(self, signal_data: dict, reason: str, qty: float = 0.0, mode: str = "paper") -> Optional[int]:
-        """Записывает сигнал, отклонённый риск-контролем, как сделку со статусом 'rejected'.
-        Включает все детали как у обычной сделки, только с пометкой причины отклонения.
-        Возвращает id созданной записи."""
-        import datetime as _dt
-        payload = {
-            "symbol": self.symbol,
-            "direction": signal_data.get("direction", "LONG"),
-            "entry_price": signal_data.get("entry_price", 0.0),
-            "exit_price": None,
-            "sl_price": signal_data.get("sl_price", 0.0),
-            "tp1_price": signal_data.get("tp1_price", 0.0),
-            "tp2_price": signal_data.get("tp2_price", 0.0),
-            "qty": qty,
-            "pnl": None,
-            "exit_reason": None,
-            "entry_time": _dt.datetime.utcnow().isoformat(),
-            "exit_time": None,
-            "is_open": False,  # Отклонённые позиции не считаются открытыми
-            "mode": mode,
-            "status": "rejected",
-            "reject_reason": reason,
-        }
-        if signal_data.get("ema_fast") is not None:
-            payload["ema_fast"] = signal_data.get("ema_fast")
-            payload["ema_slow"] = signal_data.get("ema_slow")
-            payload["volume"] = signal_data.get("volume")
-            payload["volume_ma"] = signal_data.get("volume_ma")
-        payload["preset"] = signal_data.get("preset")
-        payload["rsi"] = signal_data.get("rsi")
-        payload["macd"] = signal_data.get("macd")
-        payload["macd_signal"] = signal_data.get("macd_signal")
-        payload["macd_hist"] = signal_data.get("macd_hist")
-        payload["bb_upper"] = signal_data.get("bb_upper")
-        payload["bb_middle"] = signal_data.get("bb_middle")
-        payload["bb_lower"] = signal_data.get("bb_lower")
-        payload["atr"] = signal_data.get("atr")
-        payload["quote_volume"] = signal_data.get("quote_volume")
-        return await self._post_trade(payload)
 
     async def _post_trade(self, trade: dict) -> Optional[int]:
         for attempt in range(3):
@@ -450,26 +335,6 @@ class DbReporter:
                     await asyncio.sleep(0.5)
         return None
 
-    async def get_pending_rejected_trades(self) -> list[dict]:
-        """Возвращает все отклонённые сделки без exit_reason (ожидают симуляции)."""
-        session = await self._get_session()
-        if not session:
-            return []
-        try:
-            async with session.get(
-                f"{API_URL}/trades",
-                timeout=aiohttp.ClientTimeout(total=10),
-            ) as resp:
-                if resp.status == 200:
-                    data = await resp.json()
-                    return [
-                        t for t in data.get("trades", [])
-                        if t.get("status") == "rejected" and not t.get("exit_reason")
-                        and not str(t.get("reject_reason") or "").startswith("skip:")
-                    ]
-        except Exception as e:
-            self.log.debug(f"[REPORTER] get_pending_rejected_trades error: {e}")
-        return []
 
     async def _patch(self, data: dict) -> None:
         # Retry across API restarts: on a connection error, rebuild the

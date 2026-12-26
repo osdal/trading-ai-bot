@@ -9,7 +9,7 @@ from typing import Optional, TYPE_CHECKING
 from notifier import Notifier
 import logging
 
-from strategy import Signal
+from signal_types import Signal
 from config import Config, reverse_sl_pct_for_step
 
 if TYPE_CHECKING:

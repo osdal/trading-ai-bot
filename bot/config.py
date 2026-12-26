@@ -7,130 +7,61 @@ from typing import Optional
 
 @dataclass
 class Config:
-    symbol: str
-    timeframe: str
-    leverage: int
-    risk_pct: float
-    sl_pct: float
-    tp1_pct: float
-    tp1_close_pct: float
-    tp2_pct: float
-    ema_fast: int
-    ema_slow: int
-    volume_ma_period: int
-    volume_multiplier: float
-    mode: str
-    auto_mode: bool
-    backtest_start: str
-    backtest_end: str
-    paper_balance: float
-    log_file: str
-    htf_enabled: bool = False          # Включить старший ТФ-фильтр (основной)
-    htf_timeframe: str = "1h"          # Старший ТФ (основной): 1h | 4h | 1d ...
-    htf_ema_fast: int = 12
-    htf_ema_slow: int = 26
-    htf2_enabled: bool = False         # Включить второй старший ТФ-фильтр
-    htf2_timeframe: str = "15m"        # Старший ТФ (второй): 15m | 1h ...
-    htf2_ema_fast: int = 12
-    htf2_ema_slow: int = 26
-    recovery_enabled: bool = True
-    recovery_max_position_pct: float = 100.0
+    """Конфигурация бота ручного терминала.
+
+    В free-версии нет авторских стратегий/пресетов: бот исполняет ручные
+    заявки из дашборда и ведёт reverse-цепочку. Поля ниже отвечают за
+    сайзинг, SL/TP, комиссии и параметры reverse.
+    """
+    symbol: str = "BTCUSDT"
+    timeframe: str = "5m"
+    leverage: int = 10
+    risk_pct: float = 1.0
+    sl_pct: float = 0.5
+    tp1_pct: float = 1.0
+    tp1_close_pct: float = 100.0
+    tp2_pct: float = 1.0
+    mode: str = "live"
+    auto_mode: bool = False
+    trade_mode: str = "manual"      # manual = только ручные заявки; auto не используется в free
+    paper_balance: float = 1000.0
+    log_file: str = "logs/bot.log"
+    commission_pct: float = 0.05    # Комиссия в % для расчёта PnL
+    taker_fee_pct: float = 0.05     # Taker-комиссия в % (вход новой ноги market + консервативный выход)
+    maker_fee_pct: float = 0.02     # Maker-комиссия в % (справочно: лимитный выход TP)
     fixed_qty: float = 0.0          # Fixed position size in coins (0 = use risk_pct of balance)
     margin_pct: float = 0.0         # % от депозита на маржу: margin = round(balance*pct/100, 1); position = margin*leverage (0 = disabled)
     fixed_notional_usd: float = 0.0 # Fixed MARGIN (collateral) in USD; position = margin * leverage (0 = disabled)
     fixed_risk_usd: float = 0.0     # Fixed loss in USD at SL (0 = use risk_pct of balance)
-    trade_mode: str = "manual"      # manual = обычная логика стратегий; auto = последовательности (заглушка)
     position_size_usd: float = 0.0  # МАРЖА в USD (0 = выкл): позиция = margin * leverage.
-                                    # Приоритетнее margin_pct/fixed_*/risk_pct; глобальный дефолт live — LIVE_DEFAULT_MARGIN_USD.
     position_size_pct: float = 1.0  # % СВОБОДНОГО депозита (availableBalance) на маржу — только live (BOT_ENV=live).
                                     # margin = free_balance * pct/100; позиция = margin * leverage.
-                                    # Приоритет: ниже position_size_usd, выше LIVE_DEFAULT_MARGIN_USD/margin_pct.
                                     # 0 = выкл. По умолчанию 1%.
-    adx_period: int = 14              # ADX период для расчёта силы тренда
-    adx_threshold: float = 0.0        # ADX порог: сигналы при adx >= threshold (0 = фильтр отключён; тип. 20–25)
+    adx_period: int = 14            # ADX период (используется ATR-гейтом reverse x2)
     time_profit_close_hours: float = 0.0  # Принудительно закрыть прибыльную позицию старше N часов (0 = выкл)
-    max_open_per_cycle: int = 1       # Макс. новых позиций за цикл (0 = без лимита)
     # Лимиты позиций (per-bot, работают без перезапуска контейнера через дашборд):
     expired_after_minutes: int = 120  # «Протухание»: позиция старше N минут закрывается рынком при минимальном плюсе (0 = выкл).
-    max_positions: int = 1            # Макс. одновременно открытых позиций (включая recovery). 0 = без лимита.
+    max_positions: int = 1            # Макс. одновременно открытых позиций (0 = без лимита).
     max_positions_with_expired: int = 3  # Макс. открытых позиций включая протухшие (0 = без лимита).
-    slot_release_minutes: int = 360   # Через N минут позиция перестаёт занимать слот max_positions (0 = никогда). НЕ закрывает позицию.
-    signal_cooldown_min: int = 0      # Кулдаун между сигналами на один символ в минутах (0 = выкл)
-    rsi_period: int = 14              # RSI период (0 = выкл)
-    rsi_low: int = 30                 # RSI low threshold для LONG
-    rsi_high: int = 70                # RSI high threshold для SHORT
-    macd_fast: int = 12               # MACD fast EMA
-    macd_slow: int = 26               # MACD slow EMA
-    macd_signal: int = 9              # MACD signal line
-    bb_period: int = 20               # Bollinger Bands период
-    bb_std: float = 2.0               # Bollinger Bands стандартное отклонение
-    enabled_presets: list[str] = None  # Список активных пресетов (None = только ema_cross)
-    llm_enabled: bool = False         # Включить LLM проверку сигналов
-    llm_mock: bool = False            # Мок-режим LLM (возвращает True всегда)
-    llm_api_key: str = ""             # API ключ OpenRouter (основной)
-    llm_model: str = "minimax/minimax-m3:free"
-    llm_fallback_models: str = ""
-    llm_confidence_threshold: float = 0.7
-    llm_calls_per_min: int = 20
-    llm_per_symbol_cooldown_min: int = 5
-    llm_backoff_sec: float = 60.0
-    llm_short_backoff_sec: float = 5.0
-    llm_provider_retry_delay_sec: float = 1.0
-    gemini_api_key: str = ""
-    gemini_model: str = "gemini-flash-lite-latest"
-    groq_api_key: str = ""
-    groq_model: str = "groq/compound-mini"
-    commission_pct: float = 0.05   # Симулируемая комиссия (Taker) в %, применяется к PnL в paper/backtest
-    taker_fee_pct: float = 0.05    # Taker-комиссия в % (вход новой ноги market + консервативный выход).
-                                   # Используется в unified fee-aware reverse-сайзинге (order_manager).
-    maker_fee_pct: float = 0.02    # Maker-комиссия в % (справочно: лимитный выход TP). В сайзинге не участвует.
+    slot_release_minutes: int = 360   # Через N минут позиция перестаёт занимать слот max_positions (0 = никогда).
     reverse_profit_pct: float = 0.1  # Целевой профит сверх безубытка в % от notional выхода (0 = ровно ноль).
-                                     # Входит в unified reverse-сайзинг как p.
-    use_fixed_tp_sl: bool = False  # True = использовать фиксированные sl_pct/tp1_pct из пресета/конфига
-                                   # (БЕЗ динамического ATR SL/TP). Для честного теста 1.2%/0.4% на бэктесте.
-    preset_sl_pct: Optional[float] = None  # Переопределение SL пресета в % (None = использовать PRESET_CONFIG)
-    preset_tp_pct: Optional[float] = None  # Переопределение TP пресета в % (None = использовать PRESET_CONFIG)
+    use_fixed_tp_sl: bool = False    # True = использовать фиксированные sl_pct/tp1_pct из конфига (без ATR SL/TP).
     exchange_sl_backstop_enabled: bool = True  # True = держать на бирже ШИРОКИЙ STOP_MARKET (safety-net на случай офлайна/бана)
-                                               # сверх виртуального SL. Виртуальный SL (reverse-стратегия) НЕ трогается.
+                                               # сверх виртуального SL.
     exchange_sl_backstop_pct: float = 2.0      # Насколько backstop шире виртуального SL: LONG trigger = sl*(1-pct/100),
                                                # SHORT trigger = sl*(1+pct/100). 2.0 = на 2% дальше уровня SL.
-    exchange_sl_backstop_working_type: str = "CONTRACT_PRICE"  # По какой цене тикает биржевой STOP_MARKET:
-                                               # CONTRACT_PRICE (last price) — стоп не срабатывает от выброса mark price
-                                               # на тонких парах; MARK_PRICE — защита от манипуляций тонкой книгой,
-                                               # но даёт преждевременные стопы (WLFI 12.12: mark 0.006574 при
-                                               # контрактной цене 0.00654). Допустимые значения: CONTRACT_PRICE|MARK_PRICE.
-    reverse_breakeven_pct: float = 0.5     # % от SL, на который ставится TP обратной ноги от уровня SL:
-                                           # LONG TP = sl*(1-pct/100), SHORT TP = sl*(1+pct/100). Хедж сайзится
-                                           # ровно в безубыток: Qh = Qo * |E - P3| / |S - P3|.
+    exchange_sl_backstop_working_type: str = "CONTRACT_PRICE"  # CONTRACT_PRICE | MARK_PRICE
+    reverse_breakeven_pct: float = 0.5     # % от SL, на который ставится TP обратной ноги от уровня SL.
     reverse_sl_pct: float = 1.0            # Виртуальный SL обратной ноги от её входа: reverse SHORT
                                            # sl = E_rev*(1+pct/100), reverse LONG sl = E_rev*(1-pct/100).
     # Глубина reverse-цепочки в НОГАХ, включая исходную: 4 = исходная нога +
     # до 3 разворотов (по умолчанию), 1 = без реверсов, <= 0 = без лимита.
-    # Env MAX_CHAIN_LEGS перекрывает значение. Старые ключи reverse_chain_max и
-    # chain_max_depth из config_*.yaml игнорируются (см. max_chain_legs()).
+    # Env MAX_CHAIN_LEGS перекрывает значение.
     max_chain_legs: int = 4
-    reverse_fee_buffer_pct: float = 0.0   # Опциональная ДОП. маржа к окну безубытка сверх явных комиссий:
-                                           # w = reverse_breakeven_pct + reverse_fee_buffer_pct.
-                                           # Комиссии теперь учитываются явно (taker_fee_pct) в unified
-                                           # сайзинге, поэтому по умолчанию 0.0.
+    reverse_fee_buffer_pct: float = 0.0   # Опциональная ДОП. маржа к окну безубытка сверх явных комиссий.
     # --- Экспериментальный режим цепочки (per-symbol, по умолчанию выкл) ------
-    chain_mode: str = "off"               # "off" | "fee_addon_x2". "fee_addon_x2": позиция k+1 =
-                                           # 2 x |S_total_k| (без конфиг-капа), TP = комиссии +
-                                           # addon на нотионал ПОЗИЦИИ + накопленный убыток цикла, SL = sl_pct.
+    chain_mode: str = "off"               # "off" | "fee_addon_x2"
     chain_addon_per_10usd: float = 0.02   # fee_addon_x2: addon USD на каждые $10 нотионала ПОЗИЦИИ
-                                           # (0.02 → 0.2% позиции).
-    atr_tp_multiplier: float = 2.0         # RR для ATR-стопов: TP = atr_tp_multiplier * SL (2.0 = RR 2:1)
-    atr_tp_multiplier_long: Optional[float] = None  # Переопределение RR для LONG (None = atr_tp_multiplier)
-    atr_tp_multiplier_short: Optional[float] = None  # Переопределение RR для SHORT (None = atr_tp_multiplier)
-    atr_tp2_multiplier: float = 0.0        # TP2 (раннер) = atr_tp2_multiplier * SL. 0 = TP2 совпадает с TP1 (по умолч.)
-    min_consensus: int = 1        # Минимум РАЗНЫХ стратегий, согласных на направление (1 = выкл)
-    consensus_flat: Optional[int] = None   # consensus при ADX<15 (None = min_consensus)
-    consensus_weak: Optional[int] = None   # consensus при ADX 15-25 (None = min_consensus)
-    consensus_trend: Optional[int] = None  # consensus при ADX>=25 (None = min_consensus)
-    trend_block_short: bool = False        # True = не открывать SHORT при ADX>=25 (тренд)
-    block_hours_utc: list = field(default_factory=list)  # часы UTC, в которые НЕ входить (напр. [2,6,10])
-    excluded_presets: list = field(default_factory=list)  # пресеты, сигналы которых не открывать
-    entry_on: str = "close"       # "close" = вход по close свечи сигнала; "next_open" = по open след. свечи
 
     def __post_init__(self):
         valid_modes = ("live", "backtest")
@@ -148,32 +79,18 @@ class Config:
             raise ValueError("tp1_pct must be less than tp2_pct")
         if not (0 < self.tp1_close_pct <= 100):
             raise ValueError("tp1_close_pct must be between 0 and 100")
-        if self.ema_fast >= self.ema_slow:
-            raise ValueError("ema_fast must be less than ema_slow")
-        if self.htf_enabled and self.htf_ema_fast >= self.htf_ema_slow:
-            raise ValueError("htf_ema_fast must be less than htf_ema_slow")
-        if self.enabled_presets is None:
-            self.enabled_presets = ["ema_cross_long", "ema_cross_short"]
-        # chain_mode="fee_addon_x2" больше НЕ форсирует tp1_close_pct=100:
-        # x2-формула включается только с 5-й ноги (см. chain_step_is_x2), а ноги
-        # 1–4 работают по обычной логике частичных TP.
 
 
 def load_config(path: str = "config.yaml") -> Config:
     with open(path, encoding="utf-8") as f:
-        data = yaml.safe_load(f)
+        data = yaml.safe_load(f) or {}
     valid_fields = {f.name for f in dataclasses.fields(Config)}
     filtered = {k: v for k, v in data.items() if k in valid_fields}
     return Config(**filtered)
 
 
 def update_yaml_config_path(config_path: str, params: dict) -> None:
-    """Обновляет параметры в конкретном YAML-файле конфига.
-
-    В отличие от update_yaml_config(symbol, bot_dir), работает с любым путём —
-    включая per-client конфиги (bot/configs/live/clients/2/c2_xxx.yaml), которые
-    бот получает аргументом командной строки.
-    """
+    """Обновляет параметры в конкретном YAML-файле конфига."""
     with open(config_path, encoding="utf-8") as f:
         data = yaml.safe_load(f) or {}
     valid_fields = {f.name for f in dataclasses.fields(Config)}
@@ -193,34 +110,18 @@ def update_yaml_config(symbol: str, params: dict, bot_dir: str = ".") -> None:
 # --------------------------------------------------------------------------- #
 #  Горячее перечитывание конфига (без рестарта бота).
 #
-#  Дашборд пишет правки в config_<symbol>.yaml (PUT /bots/:symbol/config →
-#  updateYamlConfig). Раньше бот читал файл один раз при старте, поэтому
-#  изменение размера позиции/лимитов начинало действовать только после
-#  рестарта процесса. Теперь open_position() и фоновый watcher вызывают
-#  reload_config_if_changed(): при изменении mtime/размера файла значения
-#  применяются к живому объекту Config (тот же объект держат OrderManager и
-#  PositionTracker).
-#
-#  Перечитываются только runtime-safe поля: сайзинг, потолки, уровни новых
-#  позиций, риск-лимиты, reverse-параметры. Структурные поля (timeframe,
-#  leverage, индикаторные периоды, режим) требуют рестарта — по ним пишем
-#  предупреждение, но НЕ применяем: менять их на ходу нельзя без перестройки
-#  потоков данных и настройки плеча на бирже.
+#  Дашборд пишет правки в config_<symbol>.yaml. Бот перечитывает файл при
+#  изменении mtime/размера и применяет runtime-safe поля к живому объекту
+#  Config. Структурные поля (timeframe, leverage, режим) требуют рестарта.
 # --------------------------------------------------------------------------- #
 
 HOT_RELOAD_FIELDS = frozenset({
-    # Сайзинг и потолки (то, ради чего чаще всего лезут в дашборд).
+    # Сайзинг и потолки.
     "position_size_pct", "position_size_usd", "margin_pct", "risk_pct",
     "fixed_qty", "fixed_notional_usd", "fixed_risk_usd",
-    # Уровни и фильтры входа: применяются к НОВЫМ позициям, открытую не трогают.
+    # Уровни входа: применяются к НОВЫМ позициям, открытую не трогают.
     "sl_pct", "tp1_pct", "tp2_pct", "tp1_close_pct", "use_fixed_tp_sl",
-    "preset_sl_pct", "preset_tp_pct",
-    "atr_tp_multiplier", "atr_tp_multiplier_long", "atr_tp_multiplier_short",
-    "atr_tp2_multiplier",
-    "min_consensus", "consensus_flat", "consensus_weak", "consensus_trend",
-    "trend_block_short", "block_hours_utc", "excluded_presets", "enabled_presets",
-    "adx_threshold", "time_profit_close_hours", "max_open_per_cycle",
-    "signal_cooldown_min", "rsi_low", "rsi_high", "volume_multiplier", "entry_on",
+    "adx_period", "time_profit_close_hours",
     # Лимиты управления позициями.
     "expired_after_minutes", "max_positions", "max_positions_with_expired",
     "slot_release_minutes",
@@ -230,22 +131,12 @@ HOT_RELOAD_FIELDS = frozenset({
     "chain_mode", "chain_addon_per_10usd",
     "exchange_sl_backstop_enabled", "exchange_sl_backstop_pct",
     "exchange_sl_backstop_working_type",
-    # LLM-фильтр (влияет только на новые сигналы).
-    "llm_enabled", "llm_mock", "llm_confidence_threshold", "llm_calls_per_min",
-    "llm_per_symbol_cooldown_min", "llm_backoff_sec", "llm_short_backoff_sec",
-    "llm_provider_retry_delay_sec", "llm_model", "llm_fallback_models",
 })
 
 # Поля, которые нельзя менять на ходу (нужен рестарт процесса).
 RESTART_REQUIRED_FIELDS = frozenset({
     "symbol", "timeframe", "leverage", "mode", "auto_mode", "trade_mode",
-    "paper_balance", "log_file", "backtest_start", "backtest_end",
-    "ema_fast", "ema_slow", "volume_ma_period", "adx_period", "rsi_period",
-    "macd_fast", "macd_slow", "macd_signal", "bb_period", "bb_std",
-    "htf_enabled", "htf_timeframe", "htf_ema_fast", "htf_ema_slow",
-    "htf2_enabled", "htf2_timeframe", "htf2_ema_fast", "htf2_ema_slow",
-    "commission_pct", "llm_api_key", "gemini_api_key", "gemini_model",
-    "groq_api_key", "groq_model",
+    "paper_balance", "log_file", "commission_pct",
 })
 
 # (mtime_ns, size) последней успешно применённой версии файла — по абсолютному пути.
@@ -258,8 +149,6 @@ def reload_config_if_changed(cfg: Config, path: str, logger=None, force: bool = 
     Возвращает True, если хотя бы одно поле было обновлено. Ошибки чтения/парсинга
     не роняют бота: старые значения остаются, попытка повторится при следующем
     вызове (mtime запоминается только после успешного применения).
-
-    ``force=True`` игнорирует кэш mtime — используется в тестах.
     """
     if not path:
         return False
@@ -332,8 +221,6 @@ def chain_mode_x2(cfg: "Config") -> bool:
 
 # Номер ноги, с которой включается x2-формула. Нумерация ног: 1-я — обычный
 # вход, 2-я — первый reverse (reverse_chain_step=1), … 5-я — reverse_chain_step=4.
-# Значит, в order_manager step — это reverse_chain_step НОВОЙ ноги, и порог 4
-# соответствует именно 5-й ноге. Ноги 1–4 идут по обычной логике TP/SL/сайзинга.
 X2_MIN_STEP = 4
 
 
@@ -349,15 +236,6 @@ def chain_step_is_x2(cfg: "Config", step: Optional[int]) -> bool:
 # --------------------------------------------------------------------------- #
 #  Волатильностный гейт для x2.
 # --------------------------------------------------------------------------- #
-# x2 удваивает ПОЗИЦИЮ на каждой следующей ноге, а SL в fee_addon_x2
-# фиксирован (cfg.sl_pct, обычно 0.5%). Если ATR символа сопоставим с этим
-# SL, стоп стоит «в шуме»: нога получает стоп за стопом, а удвоение
-# превращает серию мелких убытков в один крупный (ZEC #67693: 10 ног,
-# 9 стопов по 0.5%, итог -9.5$ при депозите ~31$).
-# Гейт разрешает x2 только когда SL не меньше X2_MAX_ATR_MULT ATR рабочего
-# таймфрейма, т.е. стоп стоит дальше рыночного шума. 0 — гейт выключен.
-# Значение читается из env на каждой ноге, поэтому меняется без рестарта
-# контейнера (env процесса) — но для live нужен рестарт процесса бота.
 X2_MAX_ATR_MULT_DEFAULT = 2.0
 
 
@@ -374,13 +252,7 @@ def x2_max_atr_mult() -> float:
 
 
 def reset_chain_mode_after_cycle(cfg: "Config", config_path: str) -> bool:
-    """Сбрасывает chain_mode в off после полного закрытия цикла.
-
-    Вызывается ботом, когда позиция стала флэт (любое закрытие цикла: TP,
-    cum-loss cap, принудительное закрытие). Если x2 был включён — возвращаем
-    обычный режим и пишем это в YAML, чтобы после рестарта x2 не включился снова.
-    Возвращает True, если сброс реально произошёл.
-    """
+    """Сбрасывает chain_mode в off после полного закрытия цикла."""
     if not chain_mode_x2(cfg):
         return False
     try:
@@ -409,14 +281,13 @@ def _global_chain_legs_file() -> str:
 def max_chain_legs(cfg: "Config") -> int:
     """Максимальная глубина reverse-цепочки в НОГАХ, включая исходную.
 
-    4 = исходная нога + до 3 разворотов (значение по умолчанию).
+    4 = исходная нога + до 3 разворотов (по умолчанию).
     1 = только исходная нога, реверсов нет. <= 0 = без лимита.
     Приоритет:
       1. Env MAX_CHAIN_LEGS (требует перезапуска контейнера);
       2. Глобальный файл max_chain_legs.json (меняется без перезапуска ботов);
       3. Значение из config_<symbol>.yaml / БД (per-bot).
     """
-    # 1. Env var (highest priority, requires container restart).
     raw = (os.getenv("MAX_CHAIN_LEGS") or "").strip()
     if raw:
         try:
@@ -424,11 +295,6 @@ def max_chain_legs(cfg: "Config") -> int:
         except ValueError:
             pass
 
-    # 2. Глобальный override-файл: применяется ко ВСЕМ ботам сразу,
-    #    боты подхватят новое значение при следующем вызове chain_max_steps()
-    #    — без перезапуска Python-процесса. Отдельный файл для live/testnet.
-    #    ВАЖНО: 0 — валидное значение («без лимита»), отсутствие override —
-    #    это отсутствие файла (его удаляет API при сбросе).
     global_file = _global_chain_legs_file()
     try:
         if os.path.exists(global_file):
@@ -440,7 +306,6 @@ def max_chain_legs(cfg: "Config") -> int:
     except Exception:
         pass
 
-    # 3. Per-bot значение из конфига / БД.
     try:
         return int(getattr(cfg, "max_chain_legs", 4))
     except (TypeError, ValueError):
@@ -454,10 +319,7 @@ def chain_max_steps(cfg: "Config") -> int:
     Лимит в ногах max_chain_legs даёт шагов = legs - 1:
       4 ноги -> 3 шага (открываем, пока chain_step < 3);
       1 нога -> 0 шагов (валидный лимит: реверс не открывается никогда).
-    -1 = лимита нет (max_chain_legs <= 0). В main.py условия:
-      открыть следующую ногу: chain_max < 0 or chain_step < chain_max;
-      лимит достигнут:        chain_max >= 0 and chain_step >= chain_max.
-    Старые ключи reverse_chain_max / chain_max_depth игнорируются.
+    -1 = лимита нет (max_chain_legs <= 0).
     """
     legs = max_chain_legs(cfg)
     if legs <= 0:
@@ -466,12 +328,7 @@ def chain_max_steps(cfg: "Config") -> int:
 
 
 def reverse_w_pct_for_step(cfg: "Config", step: int) -> float:
-    """Цель обратной ноги в % (breakeven target).
-
-    Если включён REVERSE_STEP_DOUBLING (testnet): шаги 0 и 1 — базовый
-    reverse_breakeven_pct; начиная с 3-го (step>=2) цель удваивается каждый шаг:
-    0.5, 0.5, 1, 2, 4, 8 … Иначе — всегда базовое значение (live без изменений).
-    """
+    """Цель обратной ноги в % (breakeven target)."""
     base = float(getattr(cfg, "reverse_breakeven_pct", 0.5) or 0.0)
     if not _reverse_step_doubling():
         return base
@@ -480,12 +337,7 @@ def reverse_w_pct_for_step(cfg: "Config", step: int) -> float:
 
 
 def reverse_sl_pct_for_step(cfg: "Config", step: int) -> float:
-    """Виртуальный SL обратной ноги в % .
-
-    fee_addon_x2: SL первой и всех разворотных ног = cfg.sl_pct (0.5%).
-    При REVERSE_STEP_DOUBLING (testnet, вариант B): SL = цель + 0.3, чтобы TP
-    оставался достижимым (P(TP) ~ 50%+). Иначе — обычный cfg.reverse_sl_pct.
-    """
+    """Виртуальный SL обратной ноги в %."""
     if chain_mode_x2(cfg):
         return float(getattr(cfg, "sl_pct", 0.5) or 0.0)
     if not _reverse_step_doubling():

@@ -31,10 +31,7 @@ import { promisify } from "util";
 import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
-import { reloadConfigsFromYaml, reconcileBotRunningStates, restartDesiredBots, tryFindAllBotPids } from "./routes/bots";
-import { recoverStaleChains } from "./routes/recovery";
-import { autoModeTick, getAutoMode } from "./lib/autoMode";
-import { startGridEngine } from "./grid-engine";
+import { reloadConfigsFromYaml, reconcileBotRunningStates, tryFindAllBotPids } from "./routes/bots";
 import { configPath, assertEnvMatchesExchange, BOT_DIR, lockPrefix } from "./botPaths";
 import { checkDailyLossLimit, checkDayRollover } from "./routes/live";
 import { syncBinanceTime } from "./grid-orders-lib";
@@ -196,7 +193,6 @@ if (Number.isNaN(port) || port <= 0) {
 // только затем слушаем порт. Ботов на старте не поднимаем: в ручном режиме
 // запускает только оператор, в авто — рейтинговый тик (autoModeTick) и
 // восстановление открытых позиций, чтобы рестарт не поднял весь флот разом.
-let stopGridEngine: (() => void) | null = null;
 let stopBanMonitor: (() => void) | null = null;
 resetStaleRunningBots()
   .then(() => reloadConfigsFromYaml())
@@ -207,7 +203,6 @@ resetStaleRunningBots()
         process.exit(1);
       }
       logger.info({ port }, "Server listening");
-      stopGridEngine = startGridEngine();
       // Авто-отмена простых ручных заявок по времени (env MANUAL_ORDER_TTL_SEC).
       startManualOrderSweep();
       // Мониторинг бана Binance: одно Telegram-уведомление на каждый новый ban_until_ms.
@@ -227,43 +222,13 @@ resetStaleRunningBots()
       // показывал актуальный статус и давал нажать Start после падения/самостопа,
       // даже если событие exit процесса было потеряно.
       setInterval(() => { void reconcileBotRunningStates(); }, 30_000);
-      // Периодический авто-рестарт упавших ботов (desiredRunning) — только в
-      // авто-режиме. В ручном режиме ботов запускает только оператор.
-      setInterval(() => {
-        if (getAutoMode().mode === "auto") void restartDesiredBots();
-      }, 30_000);
-      // Глобальный авто-режим (Ручной/Авто): раз в минуту сверяет trend-снимок
-      // (services/trend) с флотом. В ручном режиме тик сразу выходит, ничего
-      // не делает. При отсутствии/устаревании снимка старты/стопы пропускаются.
-      setInterval(() => { void autoModeTick(); }, 60_000);
-      void autoModeTick();
     });
   });
 
-// Останавливаем таймер grid-движка при завершении процесса.
 function shutdown(signal: string): void {
   logger.info({ signal }, "Shutting down");
-  if (stopGridEngine) stopGridEngine();
   if (stopBanMonitor) stopBanMonitor();
   process.exit(0);
 }
 process.on("SIGINT", () => shutdown("SIGINT"));
 process.on("SIGTERM", () => shutdown("SIGTERM"));
-
-// Восстанавливаем "зависшие" locked recovery-цепочки: на старте и периодически.
-// Если бот-владелец цепочки мёртв (упал между claim и открытием позиции) —
-// цепочка возвращается в free, иначе она навсегда остаётся locked и долг
-// выпадает из ротации.
-recoverStaleChains()
-  .then((n) => { if (n > 0) logger.info({ released: n }, "Released stale locked recovery chains at startup"); })
-  .catch((e) => logger.warn({ err: e }, "Could not recover stale recovery chains at startup"));
-
-const CHAIN_CLEANUP_INTERVAL_MS = 30 * 60 * 1000; // каждые 30 минут
-setInterval(async () => {
-  try {
-    const released = await recoverStaleChains();
-    if (released > 0) logger.info({ released }, "Released stale locked recovery chains (periodic)");
-  } catch (e) {
-    logger.warn({ err: e }, "Periodic stale recovery chain cleanup failed");
-  }
-}, CHAIN_CLEANUP_INTERVAL_MS);

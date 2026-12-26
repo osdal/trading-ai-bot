@@ -24,11 +24,6 @@ TRADE_KEYWORDS = (
     "[SYNC] Restored position",
     "[STATE] Restored from file",
     "[SYNC] Restored from exchange",
-    "[RECOVERY]",
-    "[RECOVERY_DEBUG]",
-    "[RECOVERY][CLAIM_ERROR]",
-    "[RECOVERY][REPORT_ERROR]",
-    "[RECOVERY][LIMIT_EXCEEDED]",
     "[TP1_START]",
     "[TP1_RETURN]",
     "[TP2_HIT]",
@@ -41,7 +36,7 @@ TRADE_KEYWORDS = (
 
 
 class TradeOnlyFilter(logging.Filter):
-    """Пропускает в файл только сообщения о сделках и recovery."""
+    """Пропускает в файл только сообщения о сделках."""
     def filter(self, record: logging.LogRecord) -> bool:
         return any(kw in record.getMessage() for kw in TRADE_KEYWORDS)
 

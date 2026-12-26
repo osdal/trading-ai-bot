@@ -25,7 +25,7 @@ from config import (
     x2_max_atr_mult,
 )
 from rate_limit import is_ban_error, is_rate_limit_error, reset_ban_state, wait_for_ban
-from strategy import Signal
+from signal_types import Signal
 
 # Аудит ордеров (только live): пишем в logs/<env>/orders_audit.jsonl.
 BOT_ENV = (os.getenv("BOT_ENV") or "testnet").strip().lower() or "testnet"

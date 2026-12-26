@@ -1,5 +1,4 @@
 import asyncio
-import csv
 import json
 import logging
 import os
@@ -39,17 +38,14 @@ from manual_invalidation import (
     latest_closed_close,
     normalize_invalidation_conditions,
 )
-from strategy import calculate_indicators, calculate_htf_indicators, get_all_signals, get_htf_trend_latest, Signal, _calc_atr_sl_tp
-from preset_config import get_preset_config
-from signal_handler import SignalHandler
+from signal_types import Signal
 from order_manager import OrderManager
 from cum_loss_cap import CumLossCap, CapSnapshot
 from scale_command import scale_command_loop
 from position_tracker import PositionTracker, Position, _to_epoch_ms
 from binance_gate import AccountGate, wrap_client
-from backtester import run_backtest
 from db_reporter import DbReporter
-from recovery_client import RecoveryClient
+from risk_client import RiskClient
 from notifier import Notifier
 
 _this_dir = os.path.dirname(os.path.abspath(__file__))
@@ -136,8 +132,6 @@ _REVERSE_CLOSED_BY_REASON = {
     "expired_deadline": "REVERSE_EXPIRED_DEADLINE",
 }
 
-# Глобальные переменные для отслеживания recovery-состояния
-_recovery_state = {}  # {symbol: {"chainId": int, "debtAmount": float, "is_recovery": bool}}
 
 # Cumulative loss cap для reverse-цепочки: суммируем реализованный net закрытых
 # ног + текущий unrealized (со знаком). Как только суммарный убыток >= N% от
@@ -280,76 +274,6 @@ def _expired_min_profit_usd(leg_notional: float) -> float:
         return max(0.0, addon)
     return max(0.0, _EXPIRED_CLOSE_MIN_PROFIT_USD)
 
-# Очередь симуляции исходов отклонённых сигналов.
-# Каждый элемент: {"trade_id": int, "direction": str, "entry": float, "sl": float,
-#                  "tp1": float, "candles": int} — закрыт по SL/TP1 либо истёк по времени.
-_rejected_sims = []
-_REJECTED_SIM_MAX_CANDLES = 24  # максимум свечей ждём результат (24×5м = 2ч)
-SIM_COMMISSION_PCT = 0.05  # симулируемая комиссия Taker (%) для отклонённых сделок
-
-# Исходы симулированных отклонённых сигналов пишем только на live: БД их не
-# сохраняет, а для разбора дневных лимитов нужен отдельный лог с причиной отказа.
-_REJECTED_SIM_CSV = os.path.abspath(
-    os.path.join(os.path.dirname(__file__), "..", "data", "rejected_sim_live.csv")
-)
-
-
-def _append_rejected_sim_csv(sim, exit_reason, exit_time, net_pnl, log=None) -> None:
-    """Дописать строку в data/rejected_sim_live.csv (заголовок — один раз)."""
-    if BOT_ENV != "live":
-        return
-    try:
-        new_file = not os.path.exists(_REJECTED_SIM_CSV) or os.path.getsize(_REJECTED_SIM_CSV) == 0
-        with open(_REJECTED_SIM_CSV, "a", newline="", encoding="utf-8") as fh:
-            w = csv.writer(fh)
-            if new_file:
-                w.writerow(["symbol", "direction", "entry_time", "exit_time",
-                            "simulated_pnl", "reason", "reject_reason"])
-            w.writerow([
-                sim.get("symbol", "") or "",
-                sim.get("direction", "") or "",
-                sim.get("entry_time", "") or "",
-                exit_time or "",
-                round(float(net_pnl or 0), 6),
-                exit_reason or "",
-                sim.get("reject_reason") or "",
-            ])
-    except Exception as e:
-        if log is not None:
-            log.debug(f"[REJECTED_SIM] csv write failed: {e}")
-
-# Мягкая пауза, когда все слоты позиций заняты: бот продолжает получать свечи
-# по WS и обновляет индикаторы, но не считает сигналы и не делает запросов к
-# Binance/БД (иначе 7 из 8 ботов вхолостую пишут rejected-строки и дёргают REST
-# перед входом). Возобновление — на следующей свече после освобождения слота.
-SLOTS_FULL_SOFT_PAUSE = (
-    os.getenv("SLOTS_FULL_SOFT_PAUSE", "").strip().lower()
-    in ("1", "true", "yes", "on")
-)
-
-
-def _should_soft_pause(slot_state) -> bool:
-    """True, если сервер отклонил вход именно из-за лимита позиций.
-
-    Намеренно не паузим при loss_streak/pause/daily_limit/check_error: там
-    решение принимает обычный риск-путь на входе, а ошибка проверки не должна
-    «замораживать» бота.
-    """
-    if not isinstance(slot_state, dict):
-        return False
-    return (
-        not slot_state.get("allowed", True)
-        and slot_state.get("reason") == "max_positions"
-    )
-
-
-
-def _sim_commission(entry, exit_price, qty):
-    """Комиссия для симуляции в USDT (0.05% на вход и выход)."""
-    if not entry or not exit_price or not qty:
-        return 0.0
-    fee = SIM_COMMISSION_PCT / 100.0
-    return (abs(entry) + abs(exit_price)) * abs(qty) * fee
 
 
 def _tf_to_seconds(tf: str) -> int:
@@ -364,66 +288,6 @@ def _tf_to_seconds(tf: str) -> int:
     if not mult:
         return 60
     return num * mult
-
-
-def _is_loss_streak_reason(sim) -> bool:
-    """True, если отклонённый сигнал был отклонён из-за защиты от серии убытков
-    (глобальной 'risk:loss_streak' или локальной 'skip:loss_streak_*')."""
-    reason = (sim.get("reject_reason") or "")
-    return reason.startswith("risk:loss_streak") or reason.startswith("skip:loss_streak")
-
-
-# Rate-limit записи отклонённых сделок в БД. Причины вроде max_positions срабатывают
-# на КАЖДЫЙ сигнал, пока достигнут лимит позиций, — сотни записей в минуту забивают
-# API-сервер и БД. Для воронки достаточно 1 записи на (символ, причину) в окно.
-_REJECT_RECORD_COOLDOWN = 60.0
-_last_reject_record: dict[str, float] = {}
-
-
-def _reject_should_record(symbol: str, reason: str, now_ts: float) -> bool:
-    """True, если пора записать отклонение в БД (прошло больше _REJECT_RECORD_COOLDOWN)."""
-    key = f"{symbol}:{reason}"
-    if now_ts - _last_reject_record.get(key, 0.0) >= _REJECT_RECORD_COOLDOWN:
-        _last_reject_record[key] = now_ts
-        return True
-    return False
-
-
-async def _track_skipped_signal(reporter, signal, cfg, reason):
-    """Фиксирует сигнал, пропущенный лимитами/фильтрами, как rejected trade с
-    reject_reason (например 'max_positions')."""
-    if reporter is None or signal is None:
-        return
-    try:
-        import asyncio as _asyncio
-        payload = {
-            "direction": getattr(signal, "direction", "LONG"),
-            "entry_price": getattr(signal, "entry_price", 0.0),
-            "sl_price": getattr(signal, "sl_price", 0.0),
-            "tp1_price": getattr(signal, "tp1_price", 0.0),
-            "tp2_price": getattr(signal, "tp2_price", 0.0),
-            "preset": getattr(signal, "preset", None),
-            "ema_fast": getattr(signal, "ema_fast", None),
-            "ema_slow": getattr(signal, "ema_slow", None),
-            "volume": getattr(signal, "volume", None),
-            "volume_ma": getattr(signal, "volume_ma", None),
-            "rsi": getattr(signal, "rsi", None),
-            "macd": getattr(signal, "macd", None),
-            "atr": getattr(signal, "atr", None),
-        }
-        # Calculate position size that would have been opened
-        from order_manager import calc_quantity
-        balance = 1000  # Default balance for paper trades
-        qty = calc_quantity(
-            balance=balance,
-            risk_pct=cfg.risk_pct,
-            sl_pct=cfg.sl_pct,
-            entry_price=signal.entry_price,
-            leverage=cfg.leverage,
-        )
-        _asyncio.create_task(reporter.report_rejected(payload, reason, qty, mode=cfg.mode))
-    except Exception:
-        pass
 
 
 # Кэш armed-статуса (live arm-gate): перезапрашиваем не чаще раза в 5 секунд.
@@ -450,305 +314,6 @@ async def _is_armed(cfg, log) -> bool:
         log.warning(f"[ARM] armed check failed: {e}")
     _ARM_CACHE.update(ts=now, armed=armed, symbol=cfg.symbol)
     return armed
-
-
-# Кэш relay-only статуса: флаг хранится в БД (тумблер в дашборде), опрос раз в 5с.
-_RELAY_ONLY_CACHE: dict = {"ts": 0.0, "value": None, "symbol": None}
-
-
-async def _is_relay_only(cfg, log) -> bool:
-    """True если бот в режиме relay-only (не открывает свои входы).
-
-    Источник правды — флаг бота в БД (можно переключать из дашборда); при
-    недоступности API падаем на env SIGNAL_RELAY_ONLY.
-    """
-    now = time.time()
-    if _RELAY_ONLY_CACHE.get("symbol") == cfg.symbol and (now - float(_RELAY_ONLY_CACHE.get("ts", 0.0))) < 5.0:
-        return bool(_RELAY_ONLY_CACHE.get("value"))
-    val = None
-    try:
-        import requests as _sync
-        api_url = os.getenv("DASHBOARD_API_URL", "http://localhost:5001/api")
-        r = _sync.get(f"{api_url}/bots/{cfg.symbol}", timeout=5)
-        val = bool(r.json().get("relay_only", False))
-    except Exception:
-        val = os.getenv("SIGNAL_RELAY_ONLY", "false").lower() == "true"
-    _RELAY_ONLY_CACHE.update(ts=now, value=val, symbol=cfg.symbol)
-    return bool(val)
-
-
-# Кэш глобального режима флота (semi_auto | manual | auto): короткий TTL 2с,
-# чтобы обычные проверки не долбили API. Для входов (свои сигналы и relay)
-# вызываем с force=True — переключение в manual должно остановить автовход
-# сразу, без окна устаревшего режима. При сбое API держим последний успешный
-# режим, иначе считаем semi_auto (обычная торговля бота).
-_GLOBAL_MODE_CACHE: dict = {"ts": 0.0, "mode": None, "symbol": None}
-
-
-async def _get_global_mode(reporter, log, force: bool = False) -> str:
-    now = time.time()
-    same_symbol = _GLOBAL_MODE_CACHE.get("symbol") == getattr(reporter, "symbol", None)
-    if (
-        not force
-        and same_symbol
-        and _GLOBAL_MODE_CACHE.get("mode") is not None
-        and (now - float(_GLOBAL_MODE_CACHE.get("ts", 0.0))) < 2.0
-    ):
-        return str(_GLOBAL_MODE_CACHE["mode"])
-    fetched = None
-    if reporter is not None:
-        try:
-            fetched = await reporter.get_global_mode()
-        except Exception as e:
-            log.debug(f"[GLOBAL_MODE] check failed: {e}")
-    if fetched in ("semi_auto", "manual", "auto"):
-        mode = fetched
-        _GLOBAL_MODE_CACHE.update(
-            ts=now, mode=mode, symbol=getattr(reporter, "symbol", None)
-        )
-        return mode
-    if same_symbol:
-        prev = _GLOBAL_MODE_CACHE.get("mode")
-        if prev in ("semi_auto", "manual", "auto"):
-            return str(prev)
-    return "semi_auto"
-
-
-def _simulate_exit(direction, entry, sl, tp1, klines):
-    """Возвращает (exit_reason, exit_price, exit_open_time_ms) по историческим свечам."""
-    direction = direction.upper()
-    for k in klines:
-        open_time = int(k[0])
-        high = float(k[2])
-        low = float(k[3])
-        if direction == "LONG":
-            if low <= sl:
-                return "SL", sl, open_time
-            if high >= tp1:
-                return "TP1", tp1, open_time
-        else:
-            if high >= sl:
-                return "SL", sl, open_time
-            if low <= tp1:
-                return "TP1", tp1, open_time
-    return None, None, None
-
-
-def _calc_simulated_pnl(direction, entry, exit_price, qty):
-    """Считает реализованный PnL для симуляции (в USDT)."""
-    if not entry or not exit_price or not qty:
-        return 0.0
-    d = direction.upper()
-    if d == "LONG":
-        return qty * (exit_price - entry)
-    return qty * (entry - exit_price)
-
-
-def _calc_simulated_qty(cfg, signal, balance):
-    """Расчёт размера позиции, который был бы открыт, если бы сигнал прошёл."""
-    if cfg.margin_pct > 0:
-        margin = round(balance * cfg.margin_pct / 100, 1)
-        raw_qty = (margin * cfg.leverage) / signal.entry_price
-    elif cfg.fixed_notional_usd > 0:
-        raw_qty = (cfg.fixed_notional_usd * cfg.leverage) / signal.entry_price
-    elif cfg.fixed_qty > 0:
-        raw_qty = cfg.fixed_qty
-    elif cfg.fixed_risk_usd > 0:
-        raw_qty = cfg.fixed_risk_usd / (signal.entry_price * cfg.sl_pct / 100)
-    else:
-        from order_manager import calc_quantity
-        raw_qty = calc_quantity(
-            balance=balance,
-            risk_pct=cfg.risk_pct,
-            sl_pct=cfg.sl_pct,
-            entry_price=signal.entry_price,
-            leverage=cfg.leverage,
-        )
-    return raw_qty
-
-
-def _build_signal_data(signal, cfg) -> dict:
-    """Строит словарь данных сигнала для API/аналитики из объекта Signal."""
-    return {
-        "direction": signal.direction,
-        "symbol": cfg.symbol,
-        "entry_price": signal.entry_price,
-        "sl_price": signal.sl_price,
-        "tp1_price": signal.tp1_price,
-        "tp2_price": signal.tp2_price,
-        "preset": signal.preset,
-        "ema_fast": signal.ema_fast,
-        "ema_slow": signal.ema_slow,
-        "volume": signal.volume,
-        "volume_ma": signal.volume_ma,
-        "rsi": signal.rsi,
-        "macd": signal.macd,
-        "macd_signal": signal.macd_signal,
-        "macd_hist": signal.macd_hist,
-        "bb_upper": signal.bb_upper,
-        "bb_middle": signal.bb_middle,
-        "bb_lower": signal.bb_lower,
-        "atr": signal.atr,
-        "quote_volume": getattr(signal, "quote_volume", 0.0) or 0.0,
-        "leverage": cfg.leverage,
-    }
-
-
-async def _load_pending_rejected(reporter, log):
-    """Загружает из БД все отклонённые сделки без exit_reason в очередь симуляции."""
-    if reporter is None:
-        return []
-    try:
-        trades = await reporter.get_pending_rejected_trades()
-    except Exception as e:
-        log.debug(f"[REJECTED] failed to load pending trades: {e}")
-        return []
-    result = []
-    for t in trades:
-        try:
-            result.append({
-                "trade_id": t["id"],
-                "symbol": t["symbol"],
-                "direction": t.get("direction", "LONG"),
-                "entry": float(t.get("entry_price", 0) or 0),
-                "sl": float(t.get("sl_price", 0) or 0),
-                "tp1": float(t.get("tp1_price", 0) or 0),
-                "qty": float(t.get("qty", 0) or 0),
-                "entry_time": t.get("entry_time"),
-                "candles": 0,
-                "historical_checked": False,
-                "reject_reason": t.get("reject_reason"),
-            })
-        except Exception as e:
-            log.debug(f"[REJECTED] skip pending trade {t.get('id')}: {e}")
-    if result:
-        log.info(f"[REJECTED] Loaded {len(result)} pending rejected trades from DB")
-    return result
-
-
-async def _simulate_rejected_background(client, reporter, recovery, log, shutdown_event):
-    """Фоновая задача: симулирует исход отклонённых сделок по историческим свечам."""
-    while not shutdown_event.is_set():
-        try:
-            await asyncio.sleep(60)
-            if shutdown_event.is_set():
-                return
-            pending = [s for s in _rejected_sims if not s.get("historical_checked") and s.get("entry_time")]
-            if not pending:
-                continue
-            by_symbol = {}
-            for sim in pending:
-                by_symbol.setdefault(sim["symbol"], []).append(sim)
-            for symbol, sims in by_symbol.items():
-                try:
-                    earliest = min(s["entry_time"] for s in sims)
-                    dt = datetime.fromisoformat(earliest.replace("Z", "+00:00"))
-                    start_ms = int(dt.timestamp() * 1000)
-                    klines = await get_recent_klines(client, symbol, "5m", start_ms, limit=500)
-                    if not klines:
-                        continue
-                    for sim in sims:
-                        try:
-                            exit_reason, exit_price, exit_open_time = _simulate_exit(
-                                sim["direction"], sim["entry"], sim["sl"], sim["tp1"], klines
-                            )
-                            if exit_reason:
-                                exit_time = datetime.fromtimestamp(exit_open_time / 1000, tz=timezone.utc).isoformat()
-                                qty = sim.get("qty", 0.0)
-                                pnl = _calc_simulated_pnl(sim["direction"], sim["entry"], exit_price, qty)
-                                commission = _sim_commission(sim["entry"], exit_price, qty)
-                                net_pnl = pnl - commission
-                                await reporter.patch_trade(sim["trade_id"], {
-                                    "exit_price": exit_price,
-                                    "exit_reason": exit_reason,
-                                    "pnl": round(net_pnl, 4),
-                                    "commission": round(commission, 8),
-                                    "exit_time": exit_time,
-                                })
-                                log.info(
-                                    f"[REJECTED_SIM] Trade #{sim['trade_id']} {sim['symbol']} {sim['direction']} => {exit_reason} @ {exit_price} pnl={pnl:+.4f}"
-                                )
-                                _append_rejected_sim_csv(sim, exit_reason, exit_time, net_pnl, log)
-                                # Прибыльный сигнал, отклонённый защитой от серии убытков,
-                                # снимает глобальный блок (симуляция — вариант А).
-                                if net_pnl >= 0 and recovery and _is_loss_streak_reason(sim):
-                                    await recovery.report_result(net_pnl, simulated=True)
-                                _rejected_sims.remove(sim)
-                            else:
-                                sim["historical_checked"] = True
-                        except Exception as e:
-                            log.debug(f"[REJECTED_SIM] error for trade {sim['trade_id']}: {e}")
-                except Exception as e:
-                    log.debug(f"[REJECTED_SIM] error for symbol {symbol}: {e}")
-        except Exception as e:
-            log.debug(f"[REJECTED_SIM] background error: {e}")
-
-
-async def _simulate_rejected_outcome(current_price, reporter, recovery, log):
-    """Продвигает симуляцию исходов отклонённых сигналов: если цена дошла до
-    SL или TP1 фиксируем результат как exit_reason/exit_price/pnl (симулируемое,
-    позиция не открывалась). Истёкшие по времени отметки убираем без результата.
-    Прибыльный сигнал, отклонённый защитой от серии убытков, снимает блок (вариант А)."""
-    if not _rejected_sims or reporter is None:
-        return
-    kept = []
-    for sim in _rejected_sims:
-        if sim.get("historical_checked") is False:
-            # Историческая симуляция выполняется в фоновой задаче.
-            kept.append(sim)
-            continue
-        sim["candles"] = sim.get("candles", 0) + 1
-        direction = sim.get("direction", "LONG")
-        entry = sim.get("entry")
-        sl = sim.get("sl")
-        tp1 = sim.get("tp1")
-        tid = sim.get("trade_id")
-
-        hit = None
-        hit_price = None
-        if direction == "LONG":
-            if current_price <= sl:
-                hit, hit_price = "SL", current_price
-            elif current_price >= tp1:
-                hit, hit_price = "TP1", current_price
-        else:
-            if current_price >= sl:
-                hit, hit_price = "SL", current_price
-            elif current_price <= tp1:
-                hit, hit_price = "TP1", current_price
-
-        if hit and entry:
-            import datetime as _dt
-            try:
-                qty = sim.get("qty", 0.0)
-                pnl = _calc_simulated_pnl(direction, entry, hit_price, qty)
-                commission = _sim_commission(entry, hit_price, qty)
-                net_pnl = pnl - commission
-                await reporter.patch_trade(tid, {
-                    "exit_price": hit_price,
-                    "exit_reason": hit,
-                    "pnl": round(net_pnl, 4),
-                    "commission": round(commission, 8),
-                    "exit_time": _dt.datetime.utcnow().isoformat(),
-                })
-                log.info(f"[RISK_SIM] Rejected {sim.get('symbol','?')} would have HIT {hit} @ {hit_price:.4f} pnl={pnl:+.4f} (trade #{tid})")
-                _append_rejected_sim_csv(
-                    sim, hit, _dt.datetime.utcnow().isoformat(), net_pnl, log
-                )
-                # Прибыльный отклонённый сигнал снимает глобальный блок (вариант А).
-                if net_pnl >= 0 and recovery and _is_loss_streak_reason(sim):
-                    await recovery.report_result(net_pnl, simulated=True)
-            except Exception as e:
-                log.debug(f"[RISK_SIM] finalize error: {e}")
-            continue
-
-        if sim["candles"] >= _REJECTED_SIM_MAX_CANDLES:
-            log.debug(f"[RISK_SIM] Rejected trade #{tid} expired with no TP/SL")
-            continue
-
-        kept.append(sim)
-    _rejected_sims[:] = kept
-
 
 def _lock_file(symbol: str) -> str:
     # BOT_KEY — стабильный ключ инстанса (см. position_tracker._bot_key).
@@ -2150,7 +1715,7 @@ async def _expired_cycle_profit_snapshot(
 
 async def _sync_position_on_start(
     cfg, client: AsyncClient, tracker: PositionTracker,
-    order_mgr: OrderManager, log, recovery=None, notifier=None,
+    order_mgr: OrderManager, log, risk=None, notifier=None,
 ) -> None:
     if cfg.mode != "live":
         return
@@ -2230,31 +1795,16 @@ async def _sync_position_on_start(
                             reason_override="reconcile_flat" if is_old else None,
                         )
                         log.info(f"[SYNC] Closed stale trade #{trade_id} for {cfg.symbol} | pnl={pnl_val:.4f}")
-                        if pnl_val < 0 and recovery:
-                            await recovery.report(pnl=pnl_val)
-                            log.info(f"[SYNC] Reported recovery from stale trade #{trade_id} | pnl={pnl_val:.4f}")
-                            # Освобождаем захваченную recovery-цепочку, если позиция её держала,
-                            # чтобы она не осталась навсегда в статусе locked.
-                            if sync_pos and getattr(sync_pos, "recovery_chain_id", None):
-                                await recovery.release(chain_id=sync_pos.recovery_chain_id)
-                                log.info(f"[SYNC] Released locked recovery chain #{sync_pos.recovery_chain_id} for {cfg.symbol}")
+                        if pnl_val < 0 and risk:
+                            await risk.report_result(pnl_val)
                         if notifier and notifier.bot and sync_pos and ((sync_pos.mode if sync_pos else None) or cfg.mode) == "live":
                             await notifier.send_message(f"🔒 CLOSED (sync) {cfg.symbol} {sync_pos.direction} | Entry={sync_pos.entry_price} PnL={pnl_val:+.4f}")
             except Exception as e:
                 log.debug(f"[SYNC] Cleanup error: {e}")
             tracker.position = None
             tracker._clear_state()
-            # Биржа показывает, что позиции нет — любые locked-цепочки этого
-            # символа зависли (бот упал между claim и открытием, или позиция
-            # была закрыта вне бота без отчёта). Освобождаем все такие цепочки.
-            if recovery:
-                await recovery.release_all_for_symbol()
         else:
             # No tracker state either — check for stale DB trades, fetch real PnL
-            # А также освобождаем "зависшие" locked-цепочки: бот мог упасть
-            # между claim и открытием позиции, оставив цепочку locked навсегда.
-            if recovery:
-                await recovery.release_all_for_symbol()
             try:
                 import requests as sync_requests
                 api_url = os.getenv("DASHBOARD_API_URL", "http://localhost:5001/api")
@@ -2284,8 +1834,8 @@ async def _sync_position_on_start(
                             reason_override="reconcile_flat" if is_old else None,
                         )
                         log.info(f"[SYNC] Closed stale trade #{trade_id} for {cfg.symbol} | pnl={pnl_val:.4f}")
-                        if pnl_val < 0 and recovery:
-                            await recovery.report(pnl=pnl_val)
+                        if pnl_val < 0 and risk:
+                            await risk.report_result(pnl=pnl_val)
             except Exception as e:
                 log.debug(f"[SYNC] Stale trade cleanup error: {e}")
         log.info(f"[SYNC] No open position found for {cfg.symbol}")
@@ -2328,10 +1878,10 @@ async def _sync_position_on_start(
         tracker._clear_state()
         if closed_now:
             # Позиция стала нулевой. Прогоняем штатную ветку «позиции нет»:
-            # она закроет незакрытую сделку в БД и освободит recovery-цепочку.
+            # она закроет незакрытую сделку в БД и освободит risk-цепочку.
             await _sync_position_on_start(
                 cfg, client, tracker, order_mgr, log,
-                recovery=recovery, notifier=notifier,
+                risk=risk, notifier=notifier,
             )
         else:
             log.warning(
@@ -2434,12 +1984,8 @@ async def _sync_position_on_start(
                                 backstop_algo_id=getattr(pos, "backstop_algo_id", None),
                             )
                             log.info(f"[SYNC] Closed stale trade #{trade['id']} after external close | pnl={pnl_val:.4f}")
-                            if pnl_val < 0 and recovery:
-                                await recovery.report(pnl=pnl_val)
-                                # Освобождаем захваченную recovery-цепочку, если эта позиция её держала.
-                                if pos and getattr(pos, "recovery_chain_id", None):
-                                    await recovery.release(chain_id=pos.recovery_chain_id)
-                                    log.info(f"[SYNC] Released locked recovery chain #{pos.recovery_chain_id} after external close for {cfg.symbol}")
+                            if pnl_val < 0 and risk:
+                                await risk.report_result(pnl_val)
                 except Exception:
                     pass
                 # Позиции на бирже нет — снимаем осиротевший backstop.
@@ -2535,20 +2081,6 @@ async def _sync_position_on_start(
         timestamp=entry_timestamp,
         mode="live",
     )
-    # Check for locked recovery chain to preserve recovery context
-    if recovery and cfg.mode == "live":
-        import requests
-        try:
-            api_url = os.getenv("DASHBOARD_API_URL", "http://localhost:5001/api")
-            chains = requests.get(f"{api_url}/recovery/chains", timeout=5).json()
-            for ch in chains:
-                if ch.get("locked_by") == cfg.symbol and ch.get("status") == "locked":
-                    tracker.position.is_recovery = True
-                    tracker.position.recovery_chain_id = ch["id"]
-                    log.info(f"[SYNC] Marked position as recovery | chain #{ch['id']}")
-                    break
-        except Exception:
-            pass
     # Register open trade in DB so _trade_id is set for future close handling.
     # Если для этого символа уже есть открытая сделка в БД — ПЕРЕИСПОЛЬЗУЕМ её
     # (это та же позиция на бирже, восстановленная после рестарта), чтобы не
@@ -2670,8 +2202,6 @@ async def main():
         f"Config | leverage={cfg.leverage}x risk={cfg.risk_pct}% "
         f"SL={cfg.sl_pct}% TP1={cfg.tp1_pct}% TP2={cfg.tp2_pct}% auto={cfg.auto_mode}"
     )
-    if cfg.htf_enabled:
-        log.info(f"HTF filter | {cfg.htf_timeframe} EMA{cfg.htf_ema_fast}/{cfg.htf_ema_slow}")
 
     if not _acquire_lock(cfg.symbol):
         log.error(f"Another bot instance already running for {cfg.symbol} — exiting")
@@ -2705,7 +2235,7 @@ async def main():
         log.info(f"[RATE_LIMIT] Gate OFF (BINANCE_GATE_ENABLED!=1) | limit={gate.weight_limit_1m}, shed_at={gate.shed_at}")
 
     reporter = DbReporter(symbol=cfg.symbol, logger=log)
-    recovery = RecoveryClient(symbol=cfg.symbol, logger=log)
+    risk = RiskClient(symbol=cfg.symbol, logger=log)
     
     shutdown_event = asyncio.Event()
     _setup_signal_handlers(log)
@@ -2714,25 +2244,22 @@ async def main():
     log.debug(f"events logger: {events.name} handlers={len(events.handlers)}")
 
     try:
-        if cfg.mode == "backtest":
-            await run_backtest(cfg, client, log)
-            return
 
-        await _run_live_or_paper(cfg, client, log, reporter, recovery, shutdown_event, events, Notifier(),
+        await _run_live_or_paper(cfg, client, log, reporter, risk, shutdown_event, events, Notifier(),
                                  config_path=config_path)
 
     finally:
         _release_lock(cfg.symbol)
         await reporter.report_stopped()
         await reporter.close()
-        await recovery.close()
+        await risk.close()
         await client.close_connection()
         log.info("Bot stopped")
 
 
 async def _run_live_or_paper(
     cfg, client: AsyncClient, log,
-    reporter: DbReporter, recovery: RecoveryClient,
+    reporter: DbReporter, risk: RiskClient,
     shutdown_event: asyncio.Event,
     events: logging.Logger,
     notifier: Notifier,
@@ -2740,7 +2267,6 @@ async def _run_live_or_paper(
 ):
     order_mgr = OrderManager(cfg, log, client=client, config_path=config_path or None)
     tracker   = PositionTracker(cfg, log, reporter=reporter, order_mgr=order_mgr, notifier=notifier)
-    handler   = SignalHandler(cfg, log)
 
     # Горячее перечитывание конфига: дашборд пишет правки в config_<symbol>.yaml,
     # бот применяет их без рестарта. open_position() перечитывает файл перед
@@ -2770,49 +2296,15 @@ async def _run_live_or_paper(
         except Exception as e:
             log.warning(f"[STARTUP] leverage init failed: {e}")
 
-    # LLM-фильтр создаётся ОДИН раз на весь цикл жизни бота: circuit breaker и
-    # статус провайдеров должны сохраняться между сигналами (иначе при каждом
-    # сигнале лимиты/блокировки сбрасывались бы).
-    llm = None
-    if getattr(cfg, "llm_enabled", False):
-        try:
-            from llm_client import LLMClient, LLMConfig
-            llm_cfg = LLMConfig(
-                enabled=True,
-                mock=getattr(cfg, "llm_mock", False),
-                api_key=getattr(cfg, "llm_api_key", ""),
-                model=getattr(cfg, "llm_model", "llama-3.1-70b-versatile"),
-                fallback_models=getattr(cfg, "llm_fallback_models", ""),
-                gemini_api_key=getattr(cfg, "gemini_api_key", ""),
-                gemini_model=getattr(cfg, "gemini_model", "gemini-2.0-flash-exp"),
-                groq_api_key=getattr(cfg, "groq_api_key", ""),
-                groq_model=getattr(cfg, "groq_model", "groq/compound-mini"),
-                confidence_threshold=getattr(cfg, "llm_confidence_threshold", 0.7),
-                calls_per_min=getattr(cfg, "llm_calls_per_min", 20),
-                per_symbol_cooldown_min=getattr(cfg, "llm_per_symbol_cooldown_min", 5),
-                backoff_sec=getattr(cfg, "llm_backoff_sec", 60.0),
-                short_backoff_sec=getattr(cfg, "llm_short_backoff_sec", 5.0),
-                provider_retry_delay_sec=getattr(cfg, "llm_provider_retry_delay_sec", 1.0),
-            )
-            llm = LLMClient(llm_cfg)
-            log.info(f"[LLM] LLM filter enabled | groq={llm_cfg.groq_model} gemini={llm_cfg.gemini_model} openrouter={llm_cfg.model}")
-        except Exception as e:
-            log.warning(f"[LLM] Failed to init LLM client: {e}")
-            llm = None
 
     log.info("[STARTUP] Step 1: syncing position on start")
-    await _sync_position_on_start(cfg, client, tracker, order_mgr, log, recovery, notifier)
+    await _sync_position_on_start(cfg, client, tracker, order_mgr, log, risk, notifier)
     log.info("[STARTUP] Step 2: syncing done")
 
     log.info("[STARTUP] Step 3: reporting initial heartbeat")
     await reporter.report_heartbeat(0)
     log.info("[STARTUP] Step 4: heartbeat done")
 
-    # Загружаем ранее отклонённые сделки из БД в очередь симуляции
-    log.info("[STARTUP] Step 5: loading pending rejected trades")
-    loaded = await _load_pending_rejected(reporter, log)
-    _rejected_sims.extend(loaded)
-    log.info(f"[STARTUP] Step 6: loaded {len(loaded)} rejected trades")
 
     # Staggered startup: рандомная задержка, чтобы боты не бьли API
     # одновременно после рестарта контейнера (предотвращает -1003 бан).
@@ -2832,110 +2324,12 @@ async def _run_live_or_paper(
         log.warning("[STARTUP] shutdown during stagger, exiting")
         return
 
-    log.info("[STARTUP] Step 7: fetching klines for warm-up")
-    df_buffer: pd.DataFrame = pd.DataFrame()
-    _warm_attempt = 0
-    while not shutdown_event.is_set():
-        try:
-            df_buffer = await get_recent_klines(
-                client=client, symbol=cfg.symbol, interval=cfg.timeframe,
-                limit=max(cfg.ema_slow * 3, 200),
-            )
-            break
-        except Exception as e:
-            _warm_attempt += 1
-            # Пока идёт warm-up, основной цикл и graceful-stop watcher ещё не
-            # запущены: бот не отмечается живым и не видит stop_requested.
-            # При бане Binance (-1003 / 418 / 429) этот цикл крутится часами,
-            # поэтому: (1) отмечаем живость для дашборда, (2) уважаем Stop.
-            try:
-                await reporter.report_alive()
-            except Exception:
-                pass
-            try:
-                _state = await reporter.get_bot()
-            except Exception:
-                _state = None
-            if _state and _state.get("stop_requested"):
-                log.info("[STOP] graceful stop requested during warm-up — exiting")
-                try:
-                    await reporter.report_stop_reason("graceful_stop")
-                except Exception:
-                    pass
-                shutdown_event.set()
-                break
-            # Экспоненциальный бэкофф с джиттером: 5s, 10s, 20s, 40s, 60s (max)
-            _base = min(5 * (2 ** (_warm_attempt - 1)), 60)
-            _delay = _base + random.uniform(0, _base * 0.3)
-            # Бан длится часами: не заливаем лог одной строкой в минуту —
-            # пишем первые 3 попытки и далее каждую 12-ю (~раз в 10 минут).
-            if _warm_attempt <= 3 or _warm_attempt % 12 == 0:
-                log.warning(
-                    f"[STARTUP] warm-up klines failed (attempt {_warm_attempt}): {e}; "
-                    f"retry in {_delay:.1f}s"
-                )
-            else:
-                log.debug(
-                    f"[STARTUP] warm-up klines failed (attempt {_warm_attempt}): {e}; "
-                    f"retry in {_delay:.1f}s"
-                )
-            try:
-                await asyncio.wait_for(shutdown_event.wait(), timeout=_delay)
-            except asyncio.TimeoutError:
-                pass
-    if shutdown_event.is_set():
-        log.warning("[STARTUP] shutdown during warm-up, exiting")
-        return
-    df_buffer = calculate_indicators(df_buffer, cfg)
-    log.info(f"[STARTUP] Step 8: loaded {len(df_buffer)} candles for warm-up ({cfg.timeframe})")
-
-    htf_buffer: pd.DataFrame = pd.DataFrame()
-    htf_buffer_2: pd.DataFrame = pd.DataFrame()
-    htf_trend_1 = None
-    htf_trend_2 = None
-    if cfg.htf_enabled:
-        log.info("[STARTUP] Step 9: fetching HTF klines")
-        htf_buffer = await get_recent_klines(
-            client=client, symbol=cfg.symbol, interval=cfg.htf_timeframe,
-            limit=max(cfg.htf_ema_slow * 3, 100),
-        )
-        htf_buffer = calculate_htf_indicators(htf_buffer, cfg)
-        htf_trend_1 = get_htf_trend_latest(htf_buffer)
-        log.info(f"[STARTUP] Step 10: loaded {len(htf_buffer)} HTF candles | trend={htf_trend_1}")
-    else:
-        log.info("[STARTUP] Step 9: HTF disabled")
-
-    if getattr(cfg, "htf2_enabled", False):
-        log.info("[STARTUP] Step 9b: fetching HTF2 klines")
-        htf_buffer_2 = await get_recent_klines(
-            client=client, symbol=cfg.symbol, interval=cfg.htf2_timeframe,
-            limit=max(getattr(cfg, "htf2_ema_slow", 26) * 3, 100),
-        )
-        htf_buffer_2 = calculate_htf_indicators(
-            htf_buffer_2, cfg,
-            ema_fast=getattr(cfg, "htf2_ema_fast", 12),
-            ema_slow=getattr(cfg, "htf2_ema_slow", 26),
-        )
-        htf_trend_2 = get_htf_trend_latest(htf_buffer_2)
-        log.info(f"[STARTUP] Step 10b: loaded {len(htf_buffer_2)} HTF2 candles | trend={htf_trend_2}")
 
     log.info("[STARTUP] Step 11: starting candle polling")
     candle_count = [0]
     last_candle_time = [time.time()]
-    _recent_open_times = []
-    _last_signal_time = {}
-    _preset_open_counts: dict[str, int] = {}
     _consecutive_losses = 0
     _last_loss_time = 0.0
-    _loss_streak_reset_after = 3600  # 1 hour cooldown after streak triggers
-
-    def _on_position_opened(preset: str):
-        _preset_open_counts[preset] = _preset_open_counts.get(preset, 0) + 1
-
-    def _on_position_closed(preset: str):
-        cnt = _preset_open_counts.get(preset, 0)
-        if cnt > 0:
-            _preset_open_counts[preset] = cnt - 1
 
     async def process_hit(hit: str, current_price: float, candle_time_ms: int):
         nonlocal _consecutive_losses, _last_loss_time
@@ -3088,12 +2482,10 @@ async def _run_live_or_paper(
                     })
                 except Exception as e:
                     log.debug(f"[REVERSE] patch cycle_close_reason failed: {e}")
-            if preset_before and tracker.position is None:
-                _on_position_closed(preset_before)
             events.info(f"SL_CLOSE | reverse skipped ({reason}); pnl={pnl}")
             # Не сбрасываем _CUM_CAP здесь - цепочка может продолжиться на следующем реверсе
             if report:
-                await recovery.report_result(pnl)
+                await risk.report_result(pnl)
 
         async def _close_cycle_by_cum_loss_cap(
             exit_reason: str = "cum_loss_cap",
@@ -3147,8 +2539,6 @@ async def _run_live_or_paper(
                 pnl = await tracker.apply_hit_async(
                     "SL", current_price, candle_time_ms, closed_by=exit_reason
                 )
-                if preset_before and tracker.position is None:
-                    _on_position_closed(preset_before)
                 label = (
                     (
                         "REVERSE_EXPIRED_DEADLINE"
@@ -3177,13 +2567,13 @@ async def _run_live_or_paper(
                 )
                 _CUM_CAP.reset(cfg.symbol)
                 if not bool(getattr(leg, "reject_reason", None)):
-                    await recovery.report_result(pnl)
+                    await risk.report_result(pnl)
                 return pnl
             finally:
                 _CUM_CAP_CLOSING.discard(cfg.symbol)
 
         # «Отклонённая» (rejected) сделка исключается из глобального счётчика серии
-        # убытков и recovery — она не должна влиять на риск-контроль (как и на статистику).
+        # убытков и risk — она не должна влиять на риск-контроль (как и на статистику).
         is_rejected = bool(getattr(pos, 'reject_reason', None))
         if hit == "CUM_LOSS_CAP":
             # Синтетический hit: суммарный убыток цикла достиг лимита (см. тики и
@@ -3210,7 +2600,7 @@ async def _run_live_or_paper(
                         _consecutive_losses += 1
                         _last_loss_time = time.time()
             return
-        if hit == "TP1" and not pos.is_recovery:
+        if hit == "TP1":
             chain_continues = False
             events.info(f"TP1_HIT | price={current_price} total_qty={pos.total_qty} remaining_qty={pos.remaining_qty} old_sl={pos.sl_price}")
             preset_before = getattr(pos, 'preset', None)
@@ -3288,8 +2678,8 @@ async def _run_live_or_paper(
                                 _consecutive_losses += 1
                                 _last_loss_time = time.time()
                             return
-                    if recovery:
-                        risk_check = await recovery.can_open()
+                    if risk:
+                        risk_check = await risk.can_open()
                         if not risk_check.get("allowed", True):
                             reason = risk_check.get("reason", "risk_block")
                             log.warning(
@@ -3401,7 +2791,6 @@ async def _run_live_or_paper(
                                 tracker.position.backstop_algo_id = order_mgr.backstop_algo_id
                     chain_continues = True  # финальный result/statistics считает последнее закрытие
                     return  # Don't fall through to finalization — chain continues
-                _on_position_closed(preset_before)
             new_sl = tracker.position.sl_price if tracker.position else 'N/A'
             events.info(f"TP1_APPLY | pnl={pnl} new_sl={new_sl} remaining_qty={tracker.position.remaining_qty if tracker.position else 0}")
             if is_live:
@@ -3430,37 +2819,11 @@ async def _run_live_or_paper(
                 await order_mgr.cancel_all_tp_sl(pos.direction, mode=pos_mode)
                 if pos.is_reverse:
                     await _force_flat_after_reverse(pos.direction, closed_by or "market")
-                await recovery.report_result(pnl, simulated=is_rejected)
-        elif hit == "TP1" and pos.is_recovery:
-            events.info(f"TP1_HIT_RECOVERY | price={current_price} qty={pos.remaining_qty}")
-            preset_before = getattr(pos, 'preset', None)
-            pnl = await tracker.apply_hit_async(hit, current_price, candle_time_ms)
-            if preset_before and tracker.position is None:
-                _on_position_closed(preset_before)
-            events.info(f"TP1_APPLY_RECOVERY | pnl={pnl}")
-            await order_mgr.cancel_all_tp_sl(pos.direction, mode=pos_mode)
-            if is_live_close:
-                real_qty = await order_mgr._get_real_position_qty(pos.direction)
-                if real_qty > 0 and real_qty < 0.001:
-                    await order_mgr.close_dust(pos.direction, mode=pos_mode)
-            if is_live:
-                notifier.send_event("tp1_hit", {
-                    "symbol": cfg.symbol,
-                    "direction": pos.direction,
-                    "entry_price": pos.entry_price,
-                    "exit_price": current_price,
-                    "pnl": pnl,
-                    "qty": pos.total_qty,
-                })
-                await notifier.send_message(f"🎯 TP1 [RECOVERY] {cfg.symbol} {pos.direction} | Entry={pos.entry_price} Exit={current_price} PnL={pnl:+.4f}")
-            await recovery.report(pnl=pnl, chain_id=pos.recovery_chain_id)
-            await recovery.report_result(pnl)
+                await risk.report_result(pnl, simulated=is_rejected)
         elif hit == "TP2":
             events.info(f"TP2_HIT | price={current_price} qty={pos.remaining_qty}")
             preset_before = getattr(pos, 'preset', None)
             pnl = await tracker.apply_hit_async(hit, current_price, candle_time_ms)
-            if preset_before and tracker.position is None:
-                _on_position_closed(preset_before)
             events.info(f"TP2_APPLY | pnl={pnl}")
             if is_live:
                 notifier.send_event("tp2_hit", {
@@ -3479,11 +2842,7 @@ async def _run_live_or_paper(
                     await order_mgr.close_dust(pos.direction, mode=pos_mode)
             if pos.is_reverse:
                 await _force_flat_after_reverse(pos.direction)
-            if pos.is_recovery:
-                await recovery.report(pnl=pnl, chain_id=pos.recovery_chain_id)
-            elif pnl < 0 and not is_rejected:
-                await recovery.report(pnl=pnl)
-            await recovery.report_result(pnl, simulated=is_rejected)
+            await risk.report_result(pnl, simulated=is_rejected)
         else:
             events.info(f"SL_HIT | price={current_price} qty={pos.remaining_qty} tp1_hit={pos.tp1_hit}")
             preset_before = getattr(pos, 'preset', None)
@@ -3573,8 +2932,8 @@ async def _run_live_or_paper(
                 # символ уже занимает слот, поэтому сервер лимитом max_positions его не
                 # блокирует (свободные слоты остаются для новых входов, а депозит — для
                 # reverse-шагов). Запрос информационный (reserve=False).
-                if recovery:
-                    risk_check = await recovery.can_open()
+                if risk:
+                    risk_check = await risk.can_open()
                     if not risk_check.get("allowed", True):
                         reason = risk_check.get("reason", "risk_block")
                         log.warning(
@@ -3888,8 +3247,6 @@ async def _run_live_or_paper(
                     pnl = await tracker.apply_hit_async(
                         "SL", current_price, candle_time_ms, closed_by=closed_by
                     )
-                    if preset_before and tracker.position is None:
-                        _on_position_closed(preset_before)
                     if is_live_close:
                         await _force_flat_after_reverse(pos.direction, closed_by)
                     else:
@@ -3900,7 +3257,7 @@ async def _run_live_or_paper(
                         f"SL_CLOSE | chain {'stop' if cap_reached else 'fallback'}; pnl={pnl}"
                     )
                     if not is_rejected:
-                        await recovery.report_result(pnl)
+                        await risk.report_result(pnl)
                 _consecutive_losses += 1
                 _last_loss_time = time.time()
                 return
@@ -3908,9 +3265,9 @@ async def _run_live_or_paper(
             reverse_result = None
             # Сбрасываем причину прошлого отказа ДО ветвления: иначе stale
             # "rate_limit" мог бы отложить SL там, где reverse вообще не пытались
-            # открыть (is_rejected / recovery).
+            # открыть (is_rejected / risk).
             order_mgr.last_reverse_skip_reason = None
-            if not is_rejected and not pos.is_recovery:
+            if not is_rejected:
                 # Снимаем TP-ордера исходной позиции (SL на бирже не выставляется),
                 # чтобы они не сработали и не закрыли позицию до разворота.
                 try:
@@ -4100,7 +3457,7 @@ async def _run_live_or_paper(
                         f"🔄 REVERSE {cfg.symbol} {reverse_dir} | Entry={rev_entry:.4f} Qty={rev_qty:.6f} TP={rev_tp:.4f} Orig={orig_direction} {orig_qty:.6f}@{orig_entry:.4f}"
                     )
             else:
-                # Reverse не открыт (recovery/rejected/нулевой объём/ошибка) —
+                # Reverse не открыт (risk/rejected/нулевой объём/ошибка) —
                 # закрываем цикл как неудавшийся реверс (chain_failed), а не как
                 # обычный SL. Иначе в БД уходит exit_reason="SL", cycle_close_reason=None
                 # и дашборд показывает неверную причину.
@@ -4148,8 +3505,6 @@ async def _run_live_or_paper(
                 pnl = await tracker.apply_hit_async(
                     "SL", current_price, candle_time_ms, closed_by="chain_failed"
                 )
-                if preset_before and tracker.position is None:
-                    _on_position_closed(preset_before)
                 events.info(f"SL_CLOSE | first reverse failed (chain_failed); pnl={pnl}")
 
         if hit == "SL" and not is_rejected:
@@ -4159,12 +3514,8 @@ async def _run_live_or_paper(
             _consecutive_losses = 0
             _last_loss_time = 0.0
 
-    # Счётчик подряд идущих «пустых» свечей из-за занятых слотов (для лога).
-    _slot_pause = [0]
 
     async def on_candle(candle: pd.Series):
-        nonlocal df_buffer
-        nonlocal _consecutive_losses, _last_loss_time
         last_candle_time[0] = time.time()
         _ = events  # capture events in closure
         # Jitter 0–60 s после закрытия свечи: боты не долбят Binance API
@@ -4175,39 +3526,12 @@ async def _run_live_or_paper(
         except Exception:
             pass
         try:
-            new_row = pd.DataFrame([candle]).set_index("open_time")
-            df_buffer = pd.concat([df_buffer, new_row]).tail(500)
-            df_buffer = calculate_indicators(df_buffer, cfg)
             current_price = float(candle["close"])
             log.debug(f"Close price raw: {candle['close']}, current_price={current_price}")
             candle_time_ms = int(candle.name.timestamp() * 1000)
             candle_count[0] += 1
             log.debug(f"on_candle #{candle_count[0]} price={current_price}")
 
-            # Мягкая пауза: слоты позиций заняты — свечу поглотили (буфер и
-            # индикаторы обновлены), но сигналы не считаем, rejected-строки не
-            # пишем и в Binance не лезем. Возобновление — на первой свече после
-            # освобождения слота (проверка локальная, без сети).
-            if (
-                SLOTS_FULL_SOFT_PAUSE
-                and recovery is not None
-                and not tracker.has_open_position()
-            ):
-                try:
-                    _slot = await recovery.can_open(quiet=True)
-                except Exception:
-                    _slot = None
-                if _should_soft_pause(_slot):
-                    _slot_pause[0] += 1
-                    if _slot_pause[0] == 1 or _slot_pause[0] % 12 == 0:
-                        log.info(
-                            f"[PAUSE] slots full "
-                            f"({_slot.get('positions_open')}/{_slot.get('max_positions')}) "
-                            f"— idling: candles buffered, no REST/DB writes"
-                        )
-                    await reporter.report_heartbeat(current_price)
-                    return
-                _slot_pause[0] = 0
 
             if tracker.has_open_position():
                 # Лимит убытка позиции — общий (и для первой ноги, и для
@@ -4220,7 +3544,6 @@ async def _run_live_or_paper(
                     # (тот же путь, что у тикового триггера).
                     await process_hit("CUM_LOSS_CAP", current_price, candle_time_ms)
                     await reporter.report_heartbeat(current_price)
-                    await _simulate_rejected_outcome(current_price, reporter, recovery, log)
                     if tracker.has_open_position():
                         pos = tracker.position
                         await reporter.report_position({
@@ -4239,7 +3562,6 @@ async def _run_live_or_paper(
                     return
 
             await reporter.report_heartbeat(current_price)
-            await _simulate_rejected_outcome(current_price, reporter, recovery, log)
             if tracker.has_open_position():
                 pos = tracker.position
                 await reporter.report_position({
@@ -4259,11 +3581,8 @@ async def _run_live_or_paper(
                 # _CUM_CAP.reset(cfg.symbol)  # УДАЛЕНО: сброс только при полном флэте цепочки
 
             if candle_count[0] % HEARTBEAT_CANDLES == 0:
-                htf_trend_now = get_htf_trend_latest(htf_buffer) if cfg.htf_enabled else "off"
-                htf2_trend_now = get_htf_trend_latest(htf_buffer_2) if getattr(cfg, "htf2_enabled", False) else "off"
                 log.info(
-                    f"Heartbeat | candles={candle_count[0]} price={current_price:.2f} "
-                    f"htf_trend={htf_trend_now} htf2_trend={htf2_trend_now}"
+                    f"Heartbeat | candles={candle_count[0]} price={current_price:.2f}"
                 )
                 # Синхронизируем unrealized PnL с биржей для открытых позиций
                 if tracker.has_open_position() and ((tracker.position.mode if tracker.position else None) or cfg.mode) == "live":
@@ -4370,9 +3689,6 @@ async def _run_live_or_paper(
                                     closed_by=closed_by,
                                 )
                                 closed_qty = pos.remaining_qty
-                                preset_before = pos.preset if hasattr(pos, 'preset') else None
-                                if preset_before and tracker.position is None:
-                                    _on_position_closed(preset_before)
                                 if hit_type == "TP2":
                                     if (pos.mode if pos else None) == "live" or cfg.mode == "live":
                                         notifier.send_event("tp2_hit", {"symbol": cfg.symbol, "direction": pos.direction, "entry_price": pos.entry_price, "exit_price": current_price, "pnl": pnl, "qty": pos.total_qty})
@@ -4387,13 +3703,7 @@ async def _run_live_or_paper(
                                         await notifier.send_message(f"❌ SL {cfg.symbol} {pos.direction} | Entry={pos.entry_price} Exit={current_price} PnL={pnl:+.4f}")
                                 # Отменяем оставшиеся ордера на бирже
                                 await order_mgr.cancel_all_tp_sl(pos.direction, mode=(pos.mode if pos else None) or cfg.mode)
-                                if pos.is_recovery:
-                                    await recovery.release(chain_id=pos.recovery_chain_id)
-                                    await recovery.report(pnl=pnl)
-                                    log.info(f"[RECOVERY] External close on recovery | released chain #{pos.recovery_chain_id}, new chain for loss={pnl:.4f}")
-                                elif pnl < 0:
-                                        await recovery.report(pnl=pnl)
-                                await recovery.report_result(pnl)
+                                await risk.report_result(pnl)
                                 # Reverse-цикл, закрытый на бирже: строка trades
                                 # могла быть зафинализирована частично. Пересчёт
                                 # по полному окну [вход, флэт] до fallback-закрытия.
@@ -4482,481 +3792,10 @@ async def _run_live_or_paper(
                 if hit:
                     await process_hit(hit, current_price, candle_time_ms)
 
-            # Защита от открытия второй позиции по той же монете.
-            # Если после обработки сигналов TP/SL позиция всё ещё отслеживается
-            # как открытая (например, после частичного TP1, когда remaining_qty > 0),
-            # НЕ открываем новую сделку — иначе на бирже (one-way mode) две сделки
-            # сольются в одну, а в дашборде появится дубль.
-            if tracker.has_open_position():
-                log.debug(f"[GUARD] Position still open for {cfg.symbol} — skip new signal")
-                return
-
-            htf_trend = None
-            if cfg.htf_enabled and getattr(cfg, "htf2_enabled", False):
-                t1 = get_htf_trend_latest(htf_buffer)
-                t2 = get_htf_trend_latest(htf_buffer_2)
-                if t1 and t2 and t1 == t2:
-                    htf_trend = t1
-                else:
-                    log.debug(f"[HTF2] Skip signal: htf={t1} htf2={t2}")
-                    return
-            elif cfg.htf_enabled:
-                htf_trend = get_htf_trend_latest(htf_buffer)
-            elif getattr(cfg, "htf2_enabled", False):
-                htf_trend = get_htf_trend_latest(htf_buffer_2)
-
-            # Сначала считаем сигналы БЕЗ фильтра по старшему таймфрейму (htf_trend=None —
-            # HTF-фильтр выключается) и помечаем отклонённые HTF-варианты, чтобы видеть
-            # причину «высший таймфрейм» в воронке сигналов.
-            base_signals = get_all_signals(df_buffer, cfg, None, cfg.enabled_presets)
-
-            # Режимно-адаптивный consensus: зависит от зоны ADX последней свечи
-            try:
-                adx_now = float(df_buffer.iloc[-1].get("adx", 0) or 0) if "adx" in df_buffer.columns else 0.0
-            except Exception:
-                adx_now = 0.0
-            consensus = getattr(cfg, "min_consensus", 1)
-            if adx_now < 15:
-                consensus = getattr(cfg, "consensus_flat", None) or consensus
-            elif adx_now < 25:
-                consensus = getattr(cfg, "consensus_weak", None) or consensus
-            else:
-                consensus = getattr(cfg, "consensus_trend", None) or consensus
-
-            signals = get_all_signals(df_buffer, cfg, htf_trend, cfg.enabled_presets,
-                                      min_consensus=consensus)
-            if not signals:
-                return
-
-            # Pick best signal by volume (strongest conviction)
-            signals.sort(key=lambda s: s.volume, reverse=True)
-            raw_signal = signals[0]
-
-            # В тренде (ADX>=25) блокируем SHORT, если включено
-            if adx_now >= 25 and getattr(cfg, "trend_block_short", False) and raw_signal.direction == "SHORT":
-                log.debug(f"[TREND_SHORT_BLOCK] Skip SHORT {cfg.symbol} at ADX={adx_now:.1f}")
-                return
-
-            now = time.time()
-            if cfg.signal_cooldown_min > 0:
-                last_sig = _last_signal_time.get(cfg.symbol, 0)
-                if now - last_sig < cfg.signal_cooldown_min * 60:
-                    log.debug(f"[COOLDOWN] Skip signal for {cfg.symbol}: {now - last_sig:.0f}s < {cfg.signal_cooldown_min}m")
-                    await _track_skipped_signal(reporter, raw_signal, cfg, "skip:cooldown")
-                    return
-
-            if cfg.max_open_per_cycle > 0:
-                cutoff = now - 3600
-                _recent_open_times[:] = [t for t in _recent_open_times if t > cutoff]
-                if len(_recent_open_times) >= cfg.max_open_per_cycle:
-                    log.debug(f"[CYCLE_LIMIT] Skip signal for {cfg.symbol}: {len(_recent_open_times)} opens in last 1h >= max_open_per_cycle={cfg.max_open_per_cycle}")
-                    await _track_skipped_signal(reporter, raw_signal, cfg, "skip:cycle_limit")
-                    return
-
-            # Per-preset limit check
-            preset_cfg = get_preset_config(raw_signal.preset)
-            max_per_preset = preset_cfg.get("max_per_preset", 3)
-            current_preset_count = _preset_open_counts.get(raw_signal.preset, 0)
-            if max_per_preset > 0 and current_preset_count >= max_per_preset:
-                log.debug(f"[PRESET_LIMIT] Skip {raw_signal.preset} for {cfg.symbol}: {current_preset_count} >= max_per_preset={max_per_preset}")
-                await _track_skipped_signal(reporter, raw_signal, cfg, "skip:preset_limit")
-                return
-
-            # Loss streak protection удалена: единственный лимит убытка —
-            # max_position_loss_pct (убыток позиции) из дашборда.
-
-            signal = raw_signal
-            signal_data = _build_signal_data(signal, cfg)
-
-            # Optional LLM validation
-            if llm is not None:
-                try:
-                    indicators = {
-                        "rsi": signal.rsi,
-                        "macd": signal.macd,
-                        "macd_hist": signal.macd_hist,
-                        "atr": signal.atr,
-                        "bb_lower": signal.bb_lower,
-                        "bb_upper": signal.bb_upper,
-                        "bb_middle": signal.bb_middle,
-                        "volume": signal.volume,
-                        "volume_ma": signal.volume_ma,
-                        "ema_fast": signal.ema_fast,
-                        "ema_slow": signal.ema_slow,
-                    }
-                    llm_result = await llm.validate(
-                        symbol=cfg.symbol,
-                        direction=signal.direction,
-                        preset=signal.preset,
-                        entry_price=signal.entry_price,
-                        sl_price=signal.sl_price,
-                        tp_price=signal.tp1_price,
-                        indicators=indicators,
-                    )
-                    if reporter is not None:
-                        await reporter.report_llm_status(llm.status.to_dict())
-                    if llm_result is False:
-                        log.info(f"[LLM] Signal REJECTED for {cfg.symbol} {signal.preset}")
-                        signal_data["reject_reason"] = "llm_reject"
-                        if reporter is not None:
-                            trade_id = await reporter.report_rejected(signal_data, "llm_reject", mode=cfg.mode)
-                            # Отклонённый ИИ сигнал НЕ открывает позицию в трекере (иначе
-                            # rejected-позиция занимает слот и блокирует настоящие сделки
-                            # через guard в on_candle). Записываем в БД для наблюдения и
-                            # добавляем в очередь симуляции: фоновая задача найдёт исход
-                            # (SL/TP1) по историческим свечам и допишет exit_price/pnl.
-                            if trade_id:
-                                qty = _calc_simulated_qty(cfg, signal, cfg.paper_balance)
-                                _rejected_sims.append({
-                                    "trade_id": trade_id,
-                                    "symbol": cfg.symbol,
-                                    "direction": signal.direction,
-                                    "entry": float(signal.entry_price or 0),
-                                    "sl": float(signal.sl_price or 0),
-                                    "tp1": float(signal.tp1_price or 0),
-                                    "qty": qty,
-                                    "entry_time": datetime.now(timezone.utc).isoformat(),
-                                    "candles": 0,
-                                    "historical_checked": False,
-                                    "reject_reason": "llm_reject",
-                                })
-                        return
-                    elif llm_result is True:
-                        log.info(f"[LLM] Signal APPROVED for {cfg.symbol} {signal.preset}")
-                    else:
-                        log.debug(f"[LLM] Signal SKIPPED (no providers) for {cfg.symbol} {signal.preset}")
-                except Exception as e:
-                    log.warning(f"[LLM] Validation error: {e} — proceeding without LLM")
-
-            confirmed = await handler.confirm(signal)
-            if not confirmed:
-                return
-
-            # Глобальный риск-контроль: лимит позиций (max_positions) + пауза после серии убытков.
-            # Сервер считает ТОЛЬКО ПРИНЯТЫЕ открытые позиции (status != 'rejected').
-            # Договорённость: ВСЕ сделки обрабатываются одинаково — если сигнал «отклонён»
-            # (лимит/пауза и пр.), он ВСЁ РАВНО открывается как настоящая позиция
-            # (трейкер, SL/TP, видна в боте), НО помечается rejected и не учитывается
-            # в статистике/винрейте и счётчике лимита.
-            open_reject_reason = None
-            if recovery:
-                risk_check = await recovery.can_open()
-                if not risk_check.get("allowed", True):
-                    reason = risk_check.get("reason", "risk_block")
-                    if (reason == "loss_streak") or (
-                        reason == "pause" and (risk_check.get("loss_streak") or 0) > 0
-                    ):
-                        reject_key = "risk:loss_streak"
-                    else:
-                        reject_key = f"risk:{reason}"
-                    open_reject_reason = reject_key.split(":", 1)[-1]  # "max_positions"|"loss_streak"|...
-                    log.info(
-                        f"[RISK] {reject_key} for {cfg.symbol} — opening as REJECTED "
-                        f"(excluded from winrate/PnL; positions={risk_check.get('positions_open')})"
-                    )
-
-            # Для «отклонённых» сделок recovery не задействуем (без захвата цепочки).
-            if open_reject_reason:
-                claim = {"chainId": None, "debtAmount": 0.0, "bonusPct": 0.0, "enabled": False}
-            else:
-                # Пробуем захватить свободный долг для recovery-режима
-                claim = await recovery.claim()
-            recovery_target = None
-            chain_id = None
-
-            # Логируем полный ответ от сервера
-            log.info(f"[RECOVERY] claim response: {claim}")
-
-            # Потолок долга: сервер отказывает в выдаче recovery-долга, когда
-            # суммарный free+locked долг >= max_free_debt_usd. В этом случае
-            # НЕ открываем даже обычную позицию — пропускаем сигнал, чтобы
-            # не наращивать риск дальше. Rejected сделки пропускают этот лимит.
-            if claim.get("reason") == "debt_limit" and not open_reject_reason:
-                log.warning(
-                    f"[RISK] Debt limit reached (freeDebt={claim.get('freeDebt')})"
-                    f" — skipping signal for {cfg.symbol}"
-                )
-                return
-            
-            # Сохраняем состояние recovery в глобальной переменной
-            _recovery_state[cfg.symbol] = {
-                "chainId": claim.get("chainId"),
-                "debtAmount": claim.get("debtAmount", 0.0),
-                "is_recovery": claim.get("chainId") is not None,
-            }
-            
-            if claim.get("chainId") is not None:
-                chain_id = claim["chainId"]
-                debt = claim["debtAmount"]
-                bonus = claim.get("bonusPct", 0.0)
-                recovery_target = debt * (1 + bonus / 100)
-                log.info(
-                    f"[RECOVERY] Claimed chain #{chain_id} | debt={debt:.4f} "
-                    f"bonus={bonus}% target_profit={recovery_target:.4f} USDT"
-                )
-                # Перед открытием компенсатора проверяем, что на бирже нет
-                # уже открытой позиции по этому символу. Если позиция уже есть
-                # (допустим, бот только что не успел её закрыть, или была
-                # внешняя сделка) — recovery-ордер наложится на неё и на бирже
-                # (one-way mode) они сольются в одну позицию. В таком случае
-                # компенсировать нельзя — отпускаем цепочку.
-                if (signal.mode or cfg.mode) == "live" and order_mgr:
-                    try:
-                        existing_qty = await order_mgr._get_real_position_qty(signal.direction)
-                        if existing_qty >= 0.000001:
-                            log.warning(
-                                f"[RECOVERY] Skip chain #{chain_id} — position already open "
-                                f"on {cfg.symbol} {signal.direction} qty={existing_qty:.6f}. "
-                                f"Releasing chain."
-                            )
-                            await recovery.release(chain_id=chain_id)
-                            return
-                    except Exception as e:
-                        log.warning(f"[RECOVERY] Position check failed ({e}) — proceeding cautiously")
-
-            # [GUARD] Pre-entry flat guard (только live): перед открытием новой
-            # signal-позиции убеждаемся, что на бирже нет "зависшего" остатка от
-            # предыдущего цикла. В one-way режиме остаток сложился бы с новым
-            # ордером, и следующий reverse сайзился бы от раздутого нетто.
-            entry_mode = signal.mode or cfg.mode
-            # Смещение объёма под dust-остаток на бирже (знаковое): в ту же
-            # сторону — вычитаем из новой ноги, в противоположную — добавляем,
-            # чтобы итоговая позиция совпала с плановой.
-            dust_offset_qty = 0.0
-            if entry_mode == "live" and order_mgr:
-                try:
-                    order_mgr._invalidate_position_cache()
-                    stale = await order_mgr.get_position_info()
-                except Exception as e:
-                    log.warning(f"[GUARD] stale position check failed: {e}")
-                    stale = None
-                if stale and abs(stale.get("qty", 0.0)) > DUST_QTY:
-                    stale_dir = stale.get("direction")
-                    stale_qty = abs(stale.get("qty", 0.0))
-                    stale_entry = float(stale.get("entry_price", 0) or 0.0)
-                    # Пыль (< MIN_NOTIONAL) закрыть нельзя: reduceOnly даёт -2022,
-                    # обычный market -4164, а closePosition на тестнете однажды
-                    # исполнился объёмом в 800 раз больше позиции. Такой остаток
-                    # безопаснее игнорировать — следующий вход его неттит.
-                    if await order_mgr._is_dust_notional(stale_qty, stale_entry):
-                        dust_offset_qty = (
-                            stale_qty if stale_dir == signal.direction else -stale_qty
-                        )
-                        log.warning(
-                            f"[GUARD] stale dust below minNotional — ignoring | "
-                            f"qty={stale_qty:.6f} direction={stale_dir} "
-                            f"entry={stale_entry:.6f}; next entry offset={dust_offset_qty:+.6f}"
-                        )
-                    else:
-                        flattened = False
-                        try:
-                            flattened = await order_mgr.close_position_market(stale_dir, mode=entry_mode)
-                        except Exception as e:
-                            log.warning(f"[GUARD] stale flatten failed: {e}")
-                            flattened = False
-                        if not flattened:
-                            log.warning(
-                                f"[GUARD] entry skipped: could not flatten stale position | "
-                                f"qty={stale_qty:.6f} direction={stale_dir}"
-                            )
-                            return
-                        log.info(
-                            f"[GUARD] stale position flattened | qty={stale_qty:.6f} direction={stale_dir}"
-                        )
-                        # Биржа уже сфлэттенила остаток помимо логики бота. Если по
-                        # этому остатку осталась открытая строка trades (is_open=1) —
-                        # закрываем её по реальным филлам, иначе в дашборде будет
-                        # висеть пустая открытая запись. Если соответствующей строки
-                        # нет — метод ничего не пишет, логируем и продолжаем.
-                        if not await tracker.close_open_trade_from_exchange(
-                            exit_reason="stale_flatten",
-                            direction=stale_dir,
-                        ):
-                            log.info(
-                                f"[GUARD] stale position flattened but no matching open "
-                                f"trade row to close | direction={stale_dir} "
-                                f"qty={stale_qty:.6f}"
-                            )
-
-            # relay-only: свои сигналы не торгуем (вход только из testnet-релея).
-            if await _is_relay_only(cfg, log):
-                log.debug("[RELAY] relay-only mode — own entry skipped")
-                return
-            # Глобальный ручной режим: автоматические входы по сигналам запрещены.
-            # Разрешены только явные одноразовые ручные заявки из диалога.
-            if await _get_global_mode(reporter, log, force=True) == "manual":
-                log.info(f"[GLOBAL_MODE] manual — own entry skipped ({cfg.symbol})")
-                return
-            # Режим auto пока не реализован (заглушка) — новые позиции не открываем.
-            if getattr(cfg, "trade_mode", "manual") == "auto":
-                log.info(f"[TRADE_MODE] auto not implemented yet — entry skipped ({cfg.symbol})")
-                return
-            # ARM-гейт (live): торговля только после явного arm в UI.
-            if os.getenv("REQUIRE_ARM", "false").lower() == "true" and not await _is_armed(cfg, log):
-                log.info(f"[ARM] {cfg.symbol} not armed — entry skipped")
-                await _track_skipped_signal(reporter, signal, cfg, "skip:not_armed")
-                return
-            # Мягкая остановка: новые входы запрещены, текущую позицию доводим по логике.
-            if _stop_requested:
-                log.info("[STOP] graceful stop requested — new entries disabled")
-                return
-
-            # Per-preset TP/SL overrides считаются ДО open_position.
-            # Раньше они применялись после входа, от цены фактического филла, а
-            # биржевые ордера к этому моменту уже стояли на уровнях, посчитанных от
-            # цены сигнала. Из-за этого TP на бирже и TP1 в трекере расходились
-            # (на NEARUSDT 4.868 против 4.8753): биржа закрывала позицию раньше,
-            # внутренний TP1 бота не срабатывал, и выход попадал в БД как
-            # stale_close вместо TP1. Теперь уровни считаются один раз и
-            # используются и для биржевых ордеров, и для трекера.
-            is_recovery = recovery_target is not None
-            if not is_recovery and _apply_preset_atr_sl_tp(cfg, signal):
-                signal_data["sl_price"] = signal.sl_price
-                signal_data["tp1_price"] = signal.tp1_price
-                signal_data["tp2_price"] = signal.tp2_price
-
-            # Атомарное резервирование слота ПЕРЕД ордером. Ранний can_open() выше —
-            # информационный (ничего не занимает): до ордера проходят секунды (claim,
-            # guard, расчёт уровней), а сигналы многих ботов синхронны (закрытие свечи),
-            # поэтому без резерва десятки ботов одновременно видели «свободно» и
-            # max_positions превышался. Резерв атомарен на сервере. Если слот только что
-            # забрал другой бот — сигнал становится rejected (виртуальная запись), как и
-            # при раннем отказе. После этой точки до ордера путей отказа нет.
-            slot_reserved = False
-            if recovery and not open_reject_reason:
-                slot_check = await recovery.can_open(reserve=True)
-                if slot_check.get("allowed", True):
-                    slot_reserved = bool(slot_check.get("reservation_id"))
-                else:
-                    late_reason = slot_check.get("reason", "risk_block")
-                    if late_reason == "pause" and (slot_check.get("loss_streak") or 0) > 0:
-                        late_reason = "loss_streak"
-                    open_reject_reason = late_reason
-                    log.info(
-                        f"[RISK] risk:{late_reason} for {cfg.symbol} at slot reservation "
-                        f"(lost the race) — opening as REJECTED "
-                        f"(positions={slot_check.get('positions_open')})"
-                    )
-                    # Долг мог быть захвачен ранним claim(): виртуальная ветка ниже его
-                    # отпустит; состояние recovery для символа сбрасываем.
-                    _recovery_state[cfg.symbol] = {"chainId": None, "debtAmount": 0.0, "is_recovery": False}
-
-            if open_reject_reason:
-                # Отклонённая позиция: только виртуальная запись в БД, на биржу не лезем
-                log.info(f"[RISK] {open_reject_reason} for {cfg.symbol} — creating VIRTUAL rejected trade (no exchange position)")
-                qty = 0.0
-                if cfg.margin_pct > 0:
-                    margin = round(1000 * cfg.margin_pct / 100, 1)
-                    qty = (margin * cfg.leverage) / signal.entry_price
-                elif cfg.fixed_notional_usd > 0:
-                    qty = (cfg.fixed_notional_usd * cfg.leverage) / signal.entry_price
-                elif cfg.fixed_qty > 0:
-                    qty = cfg.fixed_qty
-                elif cfg.fixed_risk_usd > 0:
-                    qty = cfg.fixed_risk_usd / (signal.entry_price * cfg.sl_pct / 100)
-                else:
-                    from order_manager import calc_quantity
-                    qty = calc_quantity(
-                        balance=1000,
-                        risk_pct=cfg.risk_pct,
-                        sl_pct=cfg.sl_pct,
-                        entry_price=signal.entry_price,
-                        leverage=cfg.leverage,
-                    )
-                trade_id = await reporter.report_rejected(signal_data, open_reject_reason, qty=qty, mode=cfg.mode)
-                log.info(f"[RISK] Virtual rejected trade created: id={trade_id} reason={open_reject_reason}")
-                # Release recovery chain if one was claimed but we're not using it
-                if chain_id is not None:
-                    await recovery.release(chain_id=chain_id)
-            else:
-                # Нормальная позиция: открываем на бирже
-                try:
-                    result = await order_mgr.open_position(signal, recovery_target=recovery_target, mode=signal.mode or cfg.mode,
-                                                           dust_offset_qty=(0.0 if is_recovery else dust_offset_qty))
-                except BaseException:
-                    if slot_reserved:
-                        await recovery.release_slot()
-                    raise
-                if result is None and slot_reserved:
-                    # Ордер не выставлен — возвращаем слот, чтобы он не простаивал до TTL.
-                    await recovery.release_slot()
-                if result is not None:
-                    entry_price, qty = result[0], result[1]
-                    signal_data["qty"] = qty
-                    signal.entry_price = entry_price
-                    if is_recovery and len(result) > 2:
-                        signal.tp1_price = result[2]
-                        signal.tp2_price = result[2]  # no TP2 for recovery
-                    await tracker.open_async(
-                        signal, qty=qty,
-                        is_recovery=is_recovery,
-                        recovery_chain_id=chain_id,
-                        reject_reason=open_reject_reason,
-                    )
-                    # Персистим algoId биржевого backstop, выставленного order_mgr в
-                    # entry flow (open_position -> _place_all_orders / recovery branch),
-                    # чтобы рестарт не оставил orphan/дубль.
-                    if tracker.position is not None:
-                        tracker.position.backstop_algo_id = order_mgr.backstop_algo_id
-                        # Фактическая цена биржевого TP-лимита: нужна реконсилятору,
-                        # чтобы выход по исполненному ордеру не помечался как stale_close.
-                        tracker.position.exchange_tp_price = order_mgr.exchange_tp_price
-                        tracker._save_state()
-                    # Релей testnet→live: публикуем вход + уровни стопа/тейков
-                    # (только если задан SIGNAL_RELAY_URL; live не публикует).
-                    if os.getenv("SIGNAL_RELAY_URL"):
-                        try:
-                            await reporter.publish_relay_signal({
-                                "symbol": cfg.symbol,
-                                "kind": "entry",
-                                "direction": signal.direction,
-                                "entry_price": entry_price,
-                                "sl_price": signal.sl_price,
-                                "tp1_price": signal.tp1_price,
-                                "tp2_price": signal.tp2_price,
-                                "preset": signal.preset,
-                                "source": "testnet",
-                            })
-                        except Exception as e:
-                            log.debug(f"[RELAY] publish failed: {e}")
-                    events.info(f"POSITION_OPEN | {signal.direction} {cfg.symbol} preset={signal.preset} entry={entry_price} qty={qty} is_recovery={is_recovery} chain_id={chain_id}")
-                    if (getattr(signal, 'mode', None) or cfg.mode) == "live":
-                        notifier.send_signal(signal_data)
-                    _recent_open_times.append(now)
-                    _last_signal_time[cfg.symbol] = now
-                    _on_position_opened(signal.preset)
-                elif chain_id is not None:
-                    log.warning(f"[RECOVERY] Failed to open position for chain #{chain_id} — releasing")
-                    await recovery.release(chain_id=chain_id)
 
         except Exception as e:
             log.error(f"on_candle error: {e}", exc_info=True)
 
-    async def on_htf_candle(candle: pd.Series):
-        nonlocal htf_buffer
-        try:
-            new_row = pd.DataFrame([candle]).set_index("open_time")
-            htf_buffer = pd.concat([htf_buffer, new_row]).tail(300)
-            htf_buffer = calculate_htf_indicators(htf_buffer, cfg)
-            trend = get_htf_trend_latest(htf_buffer)
-            log.info(f"HTF candle closed | {cfg.htf_timeframe} trend={trend}")
-        except Exception as e:
-            log.error(f"on_htf_candle error: {e}", exc_info=True)
-
-    async def on_htf_candle_2(candle: pd.Series):
-        nonlocal htf_buffer_2
-        try:
-            new_row = pd.DataFrame([candle]).set_index("open_time")
-            htf_buffer_2 = pd.concat([htf_buffer_2, new_row]).tail(300)
-            htf_buffer_2 = calculate_htf_indicators(
-                htf_buffer_2, cfg,
-                ema_fast=getattr(cfg, "htf2_ema_fast", 12),
-                ema_slow=getattr(cfg, "htf2_ema_slow", 26),
-            )
-            trend = get_htf_trend_latest(htf_buffer_2)
-            log.info(f"HTF2 candle closed | {cfg.htf2_timeframe} trend={trend}")
-        except Exception as e:
-            log.error(f"on_htf_candle_2 error: {e}", exc_info=True)
 
     async def periodic_position_check():
         """Проверка состояния позиции каждые 1 час (3600 секунд)."""
@@ -4985,7 +3824,7 @@ async def _run_live_or_paper(
                                 if exchange_qty < diff_threshold:
                                     log.warning(
                                         f"[SYNC_WARNING] Position appears closed on exchange | "
-                                        f"closing trade in DB and handling recovery"
+                                        f"closing trade in DB and handling risk"
                                     )
                                     current_price = await _latest_price()
                                     if current_price > 0:
@@ -4997,7 +3836,6 @@ async def _run_live_or_paper(
                                     else:
                                         hit_type = "SL"
                                     candle_time_ms = int(__import__("time").time() * 1000)
-                                    preset_before = getattr(pos, 'preset', None)
                                     # FIX C: причина внешнего закрытия reverse-ноги.
                                     closed_by = None
                                     if pos.is_reverse:
@@ -5011,16 +3849,8 @@ async def _run_live_or_paper(
                                         hit_type, current_price or pos.entry_price,
                                         candle_time_ms, closed_by=closed_by,
                                     )
-                                    if preset_before and tracker.position is None:
-                                        _on_position_closed(preset_before)
                                     await order_mgr.cancel_all_tp_sl(pos.direction, mode=(pos.mode if pos else None) or cfg.mode)
-                                    if pos.is_recovery:
-                                        await recovery.release(chain_id=pos.recovery_chain_id)
-                                        await recovery.report(pnl=pnl, chain_id=pos.recovery_chain_id)
-                                        log.info(f"[RECOVERY] External close on recovery | released chain #{pos.recovery_chain_id}, new chain for loss={pnl:.4f}")
-                                    elif pnl < 0:
-                                        await recovery.report(pnl=pnl)
-                                    await recovery.report_result(pnl)
+                                    await risk.report_result(pnl)
                                 else:
                                     pos.remaining_qty = exchange_qty
                                     tracker._save_state()
@@ -5329,7 +4159,6 @@ async def _run_live_or_paper(
 
     phantom_reconcile_task = asyncio.create_task(_phantom_trade_reconciler())
 
-    sim_task = asyncio.create_task(_simulate_rejected_background(client, reporter, recovery, log, shutdown_event))
 
     async def _watchdog():
         # Таймаут watchdog масштабируется от таймфрейма: на 1h свеча приходит
@@ -5416,152 +4245,6 @@ async def _run_live_or_paper(
 
     graceful_task = asyncio.create_task(_graceful_stop_watcher())
 
-    # ---- Релей testnet→live: потребление сигналов (только если включено) ----
-    # LIVE получает входы и уровни стопа/тейков от testnet-бота и открывает
-    # позицию СВОИМ объёмом (сайзинг live задаётся отдельно). Arm-гейт соблюдается.
-    _relay_consume = os.getenv("SIGNAL_RELAY_CONSUME", "false").lower() == "true"
-
-    async def _relay_entry(payload: dict) -> tuple:
-        """Пытается открыть позицию по релейному сигналу. Возвращает (ok, note)."""
-        try:
-            direction = str(payload.get("direction") or "").upper()
-            entry_px = float(payload.get("entry_price") or 0)
-            if direction not in ("LONG", "SHORT") or entry_px <= 0:
-                return False, "invalid"
-            # Мягкая остановка: live-боты работают в relay-only, и это
-            # ЕДИНСТВЕННЫЙ путь входа — гейт `if _stop_requested` в
-            # обработчике своих сигналов для relay-only недостижим.
-            if _stop_requested:
-                log.info("[STOP] graceful stop requested — relay entry skipped")
-                return False, "graceful_stop"
-            # Глобальный ручной режим: автоматические relay-входы запрещены.
-            if await _get_global_mode(reporter, log, force=True) == "manual":
-                log.info("[RELAY] global manual mode — relay entry skipped")
-                return False, "global_manual"
-            # Защита от «просроченных» сигналов.
-            created = payload.get("created_at")
-            if created:
-                try:
-                    ts = pd.to_datetime(str(created), utc=True)
-                    age = (pd.Timestamp.utcnow() - ts).total_seconds()
-                    max_age = float(os.getenv("SIGNAL_RELAY_MAX_AGE_SEC", "300") or 300)
-                    if max_age > 0 and age > max_age:
-                        log.info(f"[RELAY] stale signal ({int(age)}s > {int(max_age)}s) — skipped")
-                        return False, "stale"
-                except Exception:
-                    pass
-            if os.getenv("REQUIRE_ARM", "false").lower() == "true" and not await _is_armed(cfg, log):
-                log.info("[RELAY] not armed — signal skipped")
-                return False, "not_armed"
-            if tracker.has_open_position():
-                log.info("[RELAY] position already open — signal skipped")
-                return False, "position_open"
-            # Пока не исполнился/не отменён pending manual limit entry order
-            # (лимитный ордер на бирже без позиции) — сигнал пропускаем, чтобы
-            # не открыть вторую ногу параллельно с ожидающимся лимитным входом.
-            pending_manual_limit_id = getattr(order_mgr, "manual_limit_entry_id", None)
-            if pending_manual_limit_id is not None:
-                log.info(
-                    f"[RELAY] manual limit entry order #{pending_manual_limit_id} "
-                    f"pending on {cfg.symbol} — signal skipped"
-                )
-                return False, "manual_limit_pending"
-            # Global risk check: max_positions + loss streak pause. reserve=True —
-            # атомарно занимаем слот (релей-входы тоже приходят пачкой по многим ботам).
-            slot_reserved = False
-            if recovery:
-                risk_check = await recovery.can_open(reserve=True)
-                if not risk_check.get("allowed", True):
-                    reason = risk_check.get("reason", "risk_block")
-                    log.warning(
-                        f"[RISK] Relay entry blocked by server: reason={reason} "
-                        f"positions={risk_check.get('positions_open')} — skipped for {cfg.symbol}"
-                    )
-                    return False, f"risk:{reason}"
-                slot_reserved = bool(risk_check.get("reservation_id"))
-            # Dust-остаток на бирже (live): тот же неттинг, что и для своих
-            # сигналов — иначе новая нога сложится с пылью и учёт разойдётся.
-            dust_offset_qty = 0.0
-            try:
-                order_mgr._invalidate_position_cache()
-                stale = await order_mgr.get_position_info()
-                if stale and abs(stale.get("qty", 0.0)) > DUST_QTY:
-                    stale_dir = stale.get("direction")
-                    stale_qty = abs(stale.get("qty", 0.0))
-                    stale_entry = float(stale.get("entry_price", 0) or 0.0)
-                    if await order_mgr._is_dust_notional(stale_qty, stale_entry):
-                        dust_offset_qty = stale_qty if stale_dir == direction else -stale_qty
-                        log.warning(
-                            f"[RELAY] dust on exchange — offsetting | qty={stale_qty:.6f} "
-                            f"direction={stale_dir} offset={dust_offset_qty:+.6f}"
-                        )
-            except Exception as e:
-                log.warning(f"[RELAY] dust check failed: {e}")
-            tp1 = float(payload.get("tp1_price") or 0) or entry_px
-            relay_signal = Signal(
-                direction=direction,
-                entry_price=entry_px,
-                sl_price=float(payload.get("sl_price") or 0) or entry_px,
-                tp1_price=tp1,
-                tp2_price=float(payload.get("tp2_price") or 0) or tp1,
-                timestamp=pd.Timestamp.utcnow(),
-                preset=str(payload.get("preset") or "relay"),
-            )
-            log.info(
-                f"[RELAY] executing | {direction} {cfg.symbol} preset={relay_signal.preset} "
-                f"entry={entry_px} sl={relay_signal.sl_price} tp1={relay_signal.tp1_price}"
-            )
-            try:
-                result = await order_mgr.open_position(relay_signal, mode=cfg.mode,
-                                                       dust_offset_qty=dust_offset_qty)
-            except BaseException:
-                if slot_reserved:
-                    await recovery.release_slot()
-                raise
-            if result is None:
-                log.warning("[RELAY] open_position returned None")
-                if slot_reserved:
-                    await recovery.release_slot()
-                return False, "open_failed"
-            entry_price, qty = result[0], result[1]
-            await tracker.open_async(relay_signal, qty=qty)
-            if tracker.position is not None:
-                tracker.position.backstop_algo_id = order_mgr.backstop_algo_id
-                tracker._save_state()
-            events.info(
-                f"RELAY_ENTRY | {direction} {cfg.symbol} preset={relay_signal.preset} "
-                f"entry={entry_price} qty={qty}"
-            )
-            return True, "opened"
-        except Exception as e:
-            log.error(f"[RELAY] entry failed: {e}", exc_info=True)
-            return False, f"error:{type(e).__name__}"
-
-    async def _relay_consumer():
-        while not shutdown_event.is_set():
-            await asyncio.sleep(5)
-            if shutdown_event.is_set():
-                break
-            try:
-                sigs = await reporter.get_relay_signals()
-            except Exception:
-                sigs = []
-            for s in sigs:
-                ok, note = False, "error"
-                try:
-                    ok, note = await _relay_entry(s)
-                except Exception as e:
-                    log.warning(f"[RELAY] consume error: {e}")
-                    note = f"error:{type(e).__name__}"
-                # Ack в любом случае (consumed/skipped + причина) — для счётчиков в UI.
-                try:
-                    await reporter.ack_relay_signal(
-                        int(s.get("id")), "consumed" if ok else "skipped", note
-                    )
-                except Exception:
-                    pass
-
-    relay_task = asyncio.create_task(_relay_consumer()) if _relay_consume else None
 
     # Последняя цена из WebSocket (markPrice) + время её получения. Используется
     # для SL/TP-тика и heartbeat, чтобы не дёргать REST ticker и не упираться в
@@ -5607,9 +4290,6 @@ async def _run_live_or_paper(
             try:
                 if shutdown_event.is_set():
                     break
-                if await _get_global_mode(reporter, log) != "manual":
-                    await asyncio.sleep(poll_sec)
-                    continue
                 order = await reporter.claim_manual_order()
             except asyncio.CancelledError:
                 raise
@@ -5639,12 +4319,6 @@ async def _run_live_or_paper(
                     log.warning(f"[MANUAL] ack failed for order #{order_id}: {e}")
 
             try:
-                # Свежая проверка режима: переключение могло произойти между
-                # claim и фактическим входом. Вне manual ручной ордер не открываем.
-                mode_now = await reporter.get_global_mode()
-                if mode_now != "manual":
-                    await _ack("failed", note="global mode is not manual")
-                    continue
                 if shutdown_event.is_set():
                     await _ack("failed", note="shutdown")
                     continue
@@ -5717,8 +4391,8 @@ async def _run_live_or_paper(
                     await _ack("failed", note="position_already_open")
                     continue
                 # Глобальный риск-контроль и атомарный слот.
-                if recovery:
-                    slot_check = await recovery.can_open(reserve=True)
+                if risk:
+                    slot_check = await risk.can_open(reserve=True)
                     if not slot_check.get("allowed", True):
                         reason = slot_check.get("reason", "risk_block")
                         log.warning(
@@ -5779,8 +4453,6 @@ async def _run_live_or_paper(
                     if shutdown_event.is_set() or _stop_requested:
                         return True
                     try:
-                        if await _get_global_mode(reporter, log) != "manual":
-                            return True
                         cur = await reporter.get_manual_order(order_id)
                         if cur and bool(cur.get("cancel_requested")):
                             return True
@@ -5855,11 +4527,6 @@ async def _run_live_or_paper(
                             return True
                     return False
 
-                # Ещё одна свежая проверка прямо перед ордером: за время
-                # проверки arm/риска и получения цены режим мог смениться.
-                if await reporter.get_global_mode() != "manual":
-                    await _ack("failed", note="global mode is not manual")
-                    continue
                 result = await order_mgr.open_position(
                     manual_signal,
                     mode=cfg.mode,
@@ -5933,9 +4600,9 @@ async def _run_live_or_paper(
                 log.error(f"[MANUAL] order #{order_id} error: {e}", exc_info=True)
                 await _ack("failed", note=f"error:{type(e).__name__}: {str(e)[:200]}")
             finally:
-                if slot_reserved and recovery:
+                if slot_reserved and risk:
                     try:
-                        await recovery.release_slot()
+                        await risk.release_slot()
                     except Exception:
                         pass
             await asyncio.sleep(poll_sec)
@@ -6484,10 +5151,6 @@ async def _run_live_or_paper(
                         except Exception as e:
                             log.warning(f"[TIME_PROFIT] Live close failed: {e}")
                 trade_id_before = tracker._trade_id
-                preset_before = getattr(pos, 'preset', None)
-                pnl = await tracker.apply_hit_async("TP2", current_price, int(time.time() * 1000))
-                if preset_before and tracker.position is None:
-                    _on_position_closed(preset_before)
                 if not tracker.has_open_position():
                     # Позиция закрылась тайм-профитом - цепочка может быть закончена
                     if _CUM_CAP.is_in_chain(cfg.symbol):
@@ -6498,13 +5161,8 @@ async def _run_live_or_paper(
                         await reporter.patch_trade(trade_id_before, {"exit_reason": "TIME_PROFIT"})
                     except Exception:
                         pass
-                if recovery:
-                    if pos.is_recovery:
-                        await recovery.release(chain_id=pos.recovery_chain_id)
-                        await recovery.report(pnl=pnl, chain_id=pos.recovery_chain_id)
-                    elif pnl < 0:
-                        await recovery.report(pnl=pnl)
-                    await recovery.report_result(pnl)
+                if risk:
+                    await risk.report_result(pnl)
                 if pos_mode == "live":
                     await notifier.send_message(
                         f"⏰ TIME_PROFIT {cfg.symbol} {pos.direction} | "
@@ -6525,10 +5183,6 @@ async def _run_live_or_paper(
     log.info(f"Listening for candles | {cfg.symbol} {cfg.timeframe} ...")
 
     handlers = {cfg.timeframe: on_candle}
-    if cfg.htf_enabled:
-        handlers[cfg.htf_timeframe] = on_htf_candle
-    if getattr(cfg, "htf2_enabled", False):
-        handlers[cfg.htf2_timeframe] = on_htf_candle_2
 
     use_ws = os.getenv("USE_WEBSOCKET", "true").lower() == "true"
     if use_ws:
@@ -6556,9 +5210,7 @@ async def _run_live_or_paper(
     except (asyncio.TimeoutError, asyncio.CancelledError):
         pass
 
-    _cancel_tasks = [check_task, flat_reconcile_task, sim_task, watchdog_task, time_profit_task, tick_task, heartbeat_task, graceful_task, scale_task, manual_order_task]
-    if relay_task is not None:
-        _cancel_tasks.append(relay_task)
+    _cancel_tasks = [check_task, flat_reconcile_task, watchdog_task, time_profit_task, tick_task, heartbeat_task, graceful_task, scale_task, manual_order_task]
     for task in _cancel_tasks:
         if not task.done():
             task.cancel()
@@ -6568,40 +5220,6 @@ async def _run_live_or_paper(
                 pass
 
 
-def _apply_preset_atr_sl_tp(cfg, signal) -> bool:
-    """Per-preset/ATR переопределение SL/TP перед open_position.
-
-    Возвращает True, если уровни пересчитаны. Для chain_mode="fee_addon_x2"
-    переопределение тоже применяется: x2-формула включается только с 5-й ноги,
-    а первые ноги (включая обычный вход) торгуют по обычной логике TP/SL.
-    """
-    preset_cfg = get_preset_config(signal.preset)
-    if not preset_cfg.get("tp"):
-        return False
-    tp_pct = preset_cfg["tp"]
-    sl_pct = preset_cfg.get("sl", cfg.sl_pct)
-    atr_abs = getattr(signal, "atr", 0) or 0
-    if signal.direction == "LONG":
-        mult = getattr(cfg, "atr_tp_multiplier_long", None) or getattr(cfg, "atr_tp_multiplier", 2.0)
-    else:
-        mult = getattr(cfg, "atr_tp_multiplier_short", None) or getattr(cfg, "atr_tp_multiplier", 2.0)
-    dynamic_sl, dynamic_tp = _calc_atr_sl_tp(signal.entry_price, atr_abs, sl_pct, tp_pct,
-                                             tp_multiplier=mult)
-    # TP2 (раннер) дальше TP1, если задан atr_tp2_multiplier
-    tp2_mult = getattr(cfg, "atr_tp2_multiplier", 0.0) or 0.0
-    dynamic_tp2 = tp2_mult * dynamic_sl if tp2_mult > 0 and dynamic_sl > 0 else dynamic_tp
-    sl_dist = signal.entry_price * dynamic_sl / 100
-    tp_dist = signal.entry_price * dynamic_tp / 100
-    tp2_dist = signal.entry_price * dynamic_tp2 / 100
-    if signal.direction == "LONG":
-        signal.sl_price = round(signal.entry_price - sl_dist, 8)
-        signal.tp1_price = round(signal.entry_price + tp_dist, 8)
-        signal.tp2_price = round(signal.entry_price + tp2_dist, 8)
-    else:
-        signal.sl_price = round(signal.entry_price + sl_dist, 8)
-        signal.tp1_price = round(signal.entry_price - tp_dist, 8)
-        signal.tp2_price = round(signal.entry_price - tp2_dist, 8)
-    return True
 
 
 if __name__ == "__main__":

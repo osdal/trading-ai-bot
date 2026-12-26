@@ -9,7 +9,7 @@
  * т.к. боты распределены и in-memory не согласован.
  */
 import { Router } from "express";
-import { db, tradesTable, tradingControlTable, recoveryChainsTable, botsTable } from "@workspace/db";
+import { db, tradesTable, tradingControlTable, botsTable } from "@workspace/db";
 import { eq, sql } from "drizzle-orm";
 import fs from "fs";
 import path from "path";
@@ -29,8 +29,8 @@ const router = Router();
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const CONFIG_PATH = process.env.RECOVERY_CONFIG_PATH ||
-  path.resolve(__dirname, "../../../../bot/recovery_config.yaml");
+const CONFIG_PATH = process.env.RISK_CONFIG_PATH ||
+  path.resolve(__dirname, "../../../../bot/risk_config.yaml");
 
 const GLOBAL_LIMITS_FILE = path.resolve(BOT_DIR, "..", "data", `global_limits_${BOT_ENV}.json`);
 
@@ -162,7 +162,7 @@ function applyEnvOverrides<T extends { max_positions: number; max_positions_with
   }
   // Фиксированный дневной лимит (USD) per-stack. Нужен, чтобы testnet остался
   // на $10, а live мог использовать процент (DAILY_LOSS_LIMIT_PCT) или своё
-  // значение, не меняя общий recovery_config.yaml.
+  // значение, не меняя общий risk_config.yaml.
   const env_daily = process.env.DAILY_LOSS_LIMIT_USD;
   if (env_daily !== undefined && env_daily !== null && env_daily !== "") {
     const n = Number(env_daily);
@@ -179,7 +179,7 @@ function applyEnvOverrides<T extends { max_positions: number; max_positions_with
  */
 
 function readConfig(): { max_positions: number; max_positions_with_expired: number; max_position_loss_pct: number; loss_streak_trigger: number; loss_pause_signals: number; max_free_debt_usd: number; daily_loss_limit_usd: number; pause_timeout_minutes: number; max_positions_ignore_after_hours: number } {
-  const def = { max_positions: 2, max_positions_with_expired: 3, max_position_loss_pct: defaultPositionLossPct(), loss_streak_trigger: 2, loss_pause_signals: 3, max_free_debt_usd: 15.0, daily_loss_limit_usd: 8.0, pause_timeout_minutes: 120, max_positions_ignore_after_hours: 2 };
+  const def = { max_positions: 2, max_positions_with_expired: 3, max_position_loss_pct: defaultPositionLossPct(), loss_streak_trigger: 2, loss_pause_signals: 3, max_free_debt_usd: 0, daily_loss_limit_usd: 8.0, pause_timeout_minutes: 120, max_positions_ignore_after_hours: 2 };
   try {
     const raw = yaml.load(fs.readFileSync(CONFIG_PATH, "utf8")) as any;
     const fileLimits = readGlobalLimitsFromFile();
@@ -190,7 +190,7 @@ function readConfig(): { max_positions: number; max_positions_with_expired: numb
       max_position_loss_pct: limits.max_position_loss_pct,
       loss_streak_trigger: Number(raw.loss_streak_trigger) || def.loss_streak_trigger,
       loss_pause_signals: Number(raw.loss_pause_signals) || def.loss_pause_signals,
-      max_free_debt_usd: Number(raw.max_free_debt_usd) || def.max_free_debt_usd,
+      max_free_debt_usd: raw.max_free_debt_usd !== undefined ? Number(raw.max_free_debt_usd) || 0 : def.max_free_debt_usd,
       daily_loss_limit_usd: Number(raw.daily_loss_limit_usd) || def.daily_loss_limit_usd,
       pause_timeout_minutes: raw.pause_timeout_minutes !== undefined
         ? Number(raw.pause_timeout_minutes)
@@ -348,14 +348,6 @@ async function exchangeHasPosition(symbol: string): Promise<boolean> {
     console.warn(`[trading] own-slot exchange check failed for ${symbol}:`, String(e));
     return false;
   }
-}
-
-/** Сумма всех неразрешённых долгов recovery (free + locked). */
-async function getFreeDebt(): Promise<number> {
-  const [res] = await db.select({ debt: sql<number>`COALESCE(SUM(debt_amount),0)` })
-    .from(recoveryChainsTable)
-    .where(sql`status IN ('free','locked')`);
-  return Number(res?.debt || 0);
 }
 
 /**
@@ -655,7 +647,7 @@ router.get("/status", async (_req, res) => {
     const walletUsd = liveAcct && liveAcct.wallet > 0 ? liveAcct.wallet : daily.baseline;
     const daily_net = daily.total;
     const daily_loss = Math.max(0, -daily_net);
-    const free_debt = await getFreeDebt();
+    const free_debt = 0;
     const ban = currentBan();
     res.json({
       positions_open: st.open,

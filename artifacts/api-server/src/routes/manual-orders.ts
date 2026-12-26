@@ -1,7 +1,6 @@
 import { Router } from "express";
 import { db, botsTable, manualOrdersTable } from "@workspace/db";
 import { and, desc, eq } from "drizzle-orm";
-import { getAutoMode } from "../lib/autoMode";
 import {
   ensureManualOrdersTable,
   effectiveManualTtlSec,
@@ -83,19 +82,12 @@ function serializeOrder(row: typeof manualOrdersTable.$inferSelect) {
  * POST /api/manual-orders
  * { symbol, side: "LONG"|"SHORT", volume_usd, sl_pct?, tp_pct? }
  *
- * Явный одноразовый ручной ордер из диалога. Принимается ТОЛЬКО в глобальном
- * режиме manual: сервер проверяет режим сам, а не полагается на UI. Бот при
- * необходимости стартует; ордер ложится в очередь и будет исполнен один раз.
+ * Явный одноразовый ручной ордер из диалога. Бот при необходимости стартует;
+ * ордер ложится в очередь и будет исполнен один раз.
  */
 router.post("/", async (req, res) => {
   try {
     await ensureManualOrdersTable();
-    if (getAutoMode().mode !== "manual") {
-      return res.status(403).json({
-        ok: false,
-        error: "Manual orders are allowed only in global manual mode",
-      });
-    }
     const b = req.body || {};
     const symbol = String(b.symbol ?? "").trim().toUpperCase();
     if (!/^[A-Z0-9]{4,30}$/.test(symbol)) {
@@ -204,20 +196,6 @@ router.post("/", async (req, res) => {
         created_at: now,
       })
       .returning();
-    // Повторная проверка режима ПОСЛЕ вставки: переключение из manual могло
-    // произойти, пока стартовал бот. Иначе заявка осталась бы pending и
-    // исполнилась бы при следующем включении manual.
-    if (getAutoMode().mode !== "manual") {
-      const cancelledAt = new Date().toISOString();
-      await db
-        .update(manualOrdersTable)
-        .set({ status: "cancelled", note: "cancelled: global mode changed", processed_at: cancelledAt })
-        .where(eq(manualOrdersTable.id, row.id));
-      return res.status(403).json({
-        ok: false,
-        error: "Manual orders are allowed only in global manual mode",
-      });
-    }
     logger.info(
       {
         orderId: row.id, symbol, side, volumeUsd, slPct, tpPct, orderType, limitPrice, ttlSec,
@@ -320,14 +298,11 @@ router.post("/ai-analyze", async (req, res) => {
  *
  * Атомарно забирает самую старую pending-заявку символа. Повторный вызов
  * вернёт null (или следующую), поэтому один ордер не исполнится дважды даже
- * при пересечении циклов/рестартов бота. Вне режима manual ничего не отдаём.
+ * при пересечении циклов/рестартов бота.
  */
 router.post("/claim", async (req, res) => {
   try {
     await ensureManualOrdersTable();
-    if (getAutoMode().mode !== "manual") {
-      return res.json({ ok: true, order: null });
-    }
     const symbol = String(req.body?.symbol ?? "").trim().toUpperCase();
     if (!symbol) {
       return res.status(400).json({ ok: false, error: "symbol required" });
