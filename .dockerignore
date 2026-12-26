@@ -1,0 +1,39 @@
+**/.git
+**/.gitignore
+**/node_modules
+**/__pycache__
+**/*.pyc
+**/.pytest_cache
+**/.venv
+**/venv
+**/*.tsbuildinfo
+**/dist
+artifacts/*/dist
+
+# Секреты и локальные env-файлы (в образ не попадают; монтируются/создаются на хосте)
+.env
+.env.*
+**/.env
+**/.env.*
+!.env.example
+!.env.live.example
+!**/.env.example
+!**/.env.live.example
+
+# Данные, логи, runtime-мусор
+logs/
+data/
+bot/configs/disabled/
+*.log
+*.db
+*.db-*
+bot/bot.lock*
+bot/state_*.json
+bot/data/
+bot/logs/
+
+# Документация/служебное
+README*.md
+docs/
+*.vsix
+.DS_Store

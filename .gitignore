@@ -1,0 +1,43 @@
+# Зависимости и сборка
+node_modules/
+**/node_modules/
+artifacts/*/dist/
+*.tsbuildinfo
+
+# Секреты и окружение (шаблоны остаются в git)
+.env
+.env.*
+!.env.example
+!.env.live.example
+
+# Данные и логи
+data/*
+!data/.gitkeep
+logs/*
+!logs/.gitkeep
+*.log
+*.db
+*.db-*
+*.sqlite*
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.venv/
+venv/
+
+# Runtime-файлы ботов
+bot/bot.lock*
+bot/state_*.json
+bot/data/
+bot/configs/disabled/
+
+# ОС / редакторы
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo
